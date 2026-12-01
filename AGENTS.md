@@ -1,0 +1,32 @@
+# Working in `hookloom`
+
+`hookloom` combines a Rust webhook HMAC/chaos/capture core and CLI wiretap with a multi-sample TypeScript/Zod code generator, a self-hostable Cloudflare Durable Object tunnel relay, and a React 19 studio console.
+
+## Directory map
+
+| Path                   | Ownership                                                                                                                                      |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/hookloom-core` | RFC 2104 HMAC-SHA256, constant-time comparison, provider header signers/verifiers, `ChaosPlanner`, `TunnelEnvelope`, and SQLite `CaptureStore` |
+| `crates/hookloom-cli`  | `hookloom` CLI and local HTTP wiretap server                                                                                                   |
+| `packages/codegen`     | `@hookloom/codegen`: multi-sample JSON schema merger, Zod code emitter, and Vitest idempotency test suite generator                            |
+| `apps/relay-worker`    | `@hookloom/relay-worker`: Cloudflare Worker + Durable Object WebSocket tunnel relay                                                            |
+| `apps/console`         | `@hookloom/console`: interactive capture, chaos, and codegen UI                                                                                |
+| `docs/design.md`       | Canonical cryptographic, raw-byte, tunnel, and chaos design                                                                                    |
+
+## Engineering invariants
+
+1. **Never parse-and-reserialize before HMAC verification.** Webhook providers sign the exact wire bytes (whitespace and key order included). `CaptureStore`, `TunnelEnvelope` (`body_base64`), and `verify_webhook` always transport and hash `raw_body: &[u8]` verbatim.
+2. **Constant-time digest comparison.** All signature checks compare digests with `constant_time_eq` rather than slice `==`, and enforce replay windows (`tolerance_sec`) wherever providers include timestamps.
+3. **Zero `unsafe` Rust and zero `any` TypeScript.** Enforced in CI by `mise run check`.
+
+## Commands
+
+| Task                       | Command                    |
+| -------------------------- | -------------------------- |
+| Install JS dependencies    | `mise run install`         |
+| Format Rust and TypeScript | `mise run fmt`             |
+| Run all CI checks locally  | `mise run check`           |
+| Run only Rust checks       | `mise run check:rust`      |
+| Run only TypeScript checks | `mise run check:js`        |
+| Verify Markdown links      | `mise run check:docs`      |
+| Validate GitHub workflows  | `mise run check:workflows` |

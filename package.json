@@ -1,0 +1,32 @@
+{
+  "name": "hookloom-monorepo",
+  "private": true,
+  "description": "Local-first webhook wiretap, self-hosted Cloudflare Workers/DO tunnel, HMAC verifier, and idempotency chaos studio.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kjmin-dev/hookloom.git"
+  },
+  "type": "module",
+  "scripts": {
+    "build": "pnpm --recursive --if-present run build",
+    "typecheck": "pnpm --recursive --if-present run typecheck",
+    "test": "vitest run",
+    "lint": "oxlint --deny-warnings --report-unused-disable-directives-severity=error",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "dev:console": "pnpm --filter @hookloom/console dev"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "oxfmt": "0.78.0",
+    "oxlint": "1.93.0",
+    "tsrs": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  },
+  "engines": {
+    "node": ">=26"
+  },
+  "packageManager": "pnpm@12.19.0"
+}

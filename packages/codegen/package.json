@@ -1,0 +1,27 @@
+{
+  "name": "@hookloom/codegen",
+  "version": "0.1.0",
+  "description": "Multi-sample webhook JSON to Zod schema compiler and Vitest idempotency suite generator.",
+  "license": "MIT",
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsrs -p tsconfig.build.json",
+    "typecheck": "tsrs --noEmit"
+  },
+  "devDependencies": {
+    "tsrs": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}
