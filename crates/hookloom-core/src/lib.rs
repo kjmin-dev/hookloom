@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -454,6 +455,16 @@ impl TunnelEnvelope {
     }
 }
 
+static DELIVERY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a capture key that is unique across processes sharing one vault:
+/// `del_<unix_ms>_<pid>_<seq>`. Two deliveries in the same millisecond, or with the same body
+/// length, never collide (a collision would silently replace an earlier capture).
+pub fn new_delivery_id(now_ms: i64) -> String {
+    let seq = DELIVERY_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("del_{now_ms}_{}_{seq}", std::process::id())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedDelivery {
     pub delivery_id: String,
@@ -526,44 +537,66 @@ impl CaptureStore {
         Ok(())
     }
 
+    /// Most recent captures first.
     pub fn list_recent(&self, limit: u32) -> Result<Vec<CapturedDelivery>, HookloomError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT delivery_id, provider, verified, received_at_ms,
-                    target_status, target_duration_ms, headers_json, raw_body
-             FROM captures
-             ORDER BY received_at_ms DESC
-             LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit], |r| {
-            let provider_str: String = r.get(1)?;
-            let headers_str: String = r.get(6)?;
-            Ok((
-                r.get::<_, String>(0)?,
-                provider_str,
-                r.get::<_, i32>(2)? != 0,
-                r.get::<_, i64>(3)?,
-                r.get::<_, Option<u16>>(4)?,
-                r.get::<_, Option<u32>>(5)?,
-                headers_str,
-                r.get::<_, Vec<u8>>(7)?,
-            ))
-        })?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CAPTURE_COLUMNS} FROM captures
+             ORDER BY received_at_ms DESC, rowid DESC
+             LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map(params![limit], read_capture_row)?;
+        rows.map(|row| row?.into_delivery()).collect()
+    }
 
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, p_str, verified, ts, status, dur, hdr_json, raw_body) = row?;
-            out.push(CapturedDelivery {
-                delivery_id: id,
-                provider: Provider::parse(&p_str).unwrap_or(Provider::Github),
-                verified,
-                received_at_ms: ts,
-                target_status: status,
-                target_duration_ms: dur,
-                headers: serde_json::from_str(&hdr_json)?,
-                raw_body,
-            });
-        }
-        Ok(out)
+    /// Looks up one capture by its delivery ID.
+    pub fn get(&self, delivery_id: &str) -> Result<Option<CapturedDelivery>, HookloomError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CAPTURE_COLUMNS} FROM captures WHERE delivery_id = ?1"
+        ))?;
+        let mut rows = stmt.query_map(params![delivery_id], read_capture_row)?;
+        rows.next().map(|row| row?.into_delivery()).transpose()
+    }
+}
+
+const CAPTURE_COLUMNS: &str = "delivery_id, provider, verified, received_at_ms, \
+     target_status, target_duration_ms, headers_json, raw_body";
+
+struct CaptureRow {
+    delivery_id: String,
+    provider: String,
+    verified: bool,
+    received_at_ms: i64,
+    target_status: Option<u16>,
+    target_duration_ms: Option<u32>,
+    headers_json: String,
+    raw_body: Vec<u8>,
+}
+
+fn read_capture_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CaptureRow> {
+    Ok(CaptureRow {
+        delivery_id: r.get(0)?,
+        provider: r.get(1)?,
+        verified: r.get::<_, i32>(2)? != 0,
+        received_at_ms: r.get(3)?,
+        target_status: r.get(4)?,
+        target_duration_ms: r.get(5)?,
+        headers_json: r.get(6)?,
+        raw_body: r.get(7)?,
+    })
+}
+
+impl CaptureRow {
+    fn into_delivery(self) -> Result<CapturedDelivery, HookloomError> {
+        Ok(CapturedDelivery {
+            delivery_id: self.delivery_id,
+            provider: Provider::parse(&self.provider).unwrap_or(Provider::Github),
+            verified: self.verified,
+            received_at_ms: self.received_at_ms,
+            target_status: self.target_status,
+            target_duration_ms: self.target_duration_ms,
+            headers: serde_json::from_str(&self.headers_json)?,
+            raw_body: self.raw_body,
+        })
     }
 }
 
@@ -656,6 +689,41 @@ mod tests {
             TunnelEnvelope::decode_body(&body_base64).expect("decode"),
             "{\"id\":\"evt_1\",  \"amount\" : 49000,\"currency\":\"\u{20a9}\"}\n".as_bytes()
         );
+    }
+
+    #[test]
+    fn delivery_ids_never_collide_within_a_millisecond_and_captures_are_not_replaced() {
+        let ids: std::collections::BTreeSet<String> = (0..10_000)
+            .map(|_| new_delivery_id(1_764_590_000_123))
+            .collect();
+        assert_eq!(ids.len(), 10_000);
+
+        // Same second, same body length: previously both mapped to one key and the first was lost.
+        let mut store = CaptureStore::open_in_memory().expect("store");
+        for body in [b"{\"id\":\"evt_a\"}", b"{\"id\":\"evt_b\"}"] {
+            store
+                .record(&CapturedDelivery {
+                    delivery_id: new_delivery_id(1_764_590_000_123),
+                    provider: Provider::Stripe,
+                    verified: true,
+                    received_at_ms: 1_764_590_000_123,
+                    target_status: Some(200),
+                    target_duration_ms: Some(1),
+                    headers: BTreeMap::new(),
+                    raw_body: body.to_vec(),
+                })
+                .expect("record");
+        }
+        let listed = store.list_recent(10).expect("list");
+        assert_eq!(listed.len(), 2);
+        // Ties on `received_at_ms` list the later insert first.
+        assert_eq!(listed[0].raw_body, b"{\"id\":\"evt_b\"}");
+        let first = store
+            .get(&listed[1].delivery_id)
+            .expect("get")
+            .expect("found");
+        assert_eq!(first.raw_body, b"{\"id\":\"evt_a\"}");
+        assert!(store.get("del_missing").expect("get").is_none());
     }
 
     #[test]

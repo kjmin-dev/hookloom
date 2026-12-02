@@ -7,12 +7,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use hookloom_core::{
     CaptureStore, CapturedDelivery, ChaosMode, HookloomError, Provider, build_chaos_schedule,
-    sign_webhook, verify_webhook,
+    new_delivery_id, sign_webhook, verify_webhook,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -102,11 +102,17 @@ enum Command {
     },
 }
 
+fn parse_provider(raw: &str) -> Result<Provider, String> {
+    Provider::parse(raw).ok_or_else(|| {
+        format!("unknown provider `{raw}` (expected stripe, paddle, github, standard_webhooks)")
+    })
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("hookloom: error: {err}");
             ExitCode::FAILURE
@@ -114,14 +120,14 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cli.command {
         Command::Sign {
             provider,
             secret,
             payload,
         } => {
-            let p = Provider::parse(&provider).unwrap_or(Provider::Stripe);
+            let p = parse_provider(&provider)?;
             let now_sec = unix_now_sec();
             let headers = sign_webhook(p, &secret, payload.as_bytes(), now_sec, "msg_cli_01")?;
             println!("{}", serde_json::to_string_pretty(&headers)?);
@@ -151,7 +157,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             provider,
             secret,
         } => {
-            let p = Provider::parse(&provider).unwrap_or(Provider::Stripe);
+            let p = parse_provider(&provider)?;
             let store = Arc::new(Mutex::new(CaptureStore::open(&db)?));
             let secret = Arc::new(secret);
             let listener = TcpListener::bind(listen).await?;
@@ -189,14 +195,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             no_api,
             forward_timeout_sec,
         } => {
-            let provider = match provider.as_deref() {
-                None => None,
-                Some(raw) => Some(Provider::parse(raw).ok_or_else(|| {
-                    format!(
-                        "unknown provider `{raw}` (expected stripe, paddle, github, standard_webhooks)"
-                    )
-                })?),
-            };
+            let provider = provider.as_deref().map(parse_provider).transpose()?;
             let mut config = tunnel::TunnelConfig::new(&relay, &endpoint, token, &forward)?;
             config.provider = provider;
             config.secret = secret.filter(|s| !s.is_empty());
@@ -223,7 +222,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("hookloom: tunnel closed");
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Serves the console capture API in the background; a busy port only disables the API.
@@ -284,6 +283,8 @@ async fn handle_wiretap(
         return Ok(json_reply(status, &body));
     }
 
+    let started = Instant::now();
+    let now_ms = unix_now_ms();
     let mut headers = BTreeMap::new();
     for (k, v) in req.headers() {
         if let Ok(val) = v.to_str() {
@@ -301,28 +302,33 @@ async fn handle_wiretap(
         }
     };
 
-    let now_sec = unix_now_sec();
-    let verified = verify_webhook(provider, secret, &headers, &raw_body, now_sec, 300).is_ok();
-    let delivery_id = format!("del_{now_sec}_{}", raw_body.len());
-
-    if let Ok(mut guard) = store.lock() {
-        let _ = guard.record(&CapturedDelivery {
-            delivery_id: delivery_id.clone(),
-            provider,
-            verified,
-            received_at_ms: now_sec * 1_000,
-            target_status: Some(if verified { 200 } else { 401 }),
-            target_duration_ms: Some(1),
-            headers,
-            raw_body,
-        });
-    }
-
+    let verified =
+        verify_webhook(provider, secret, &headers, &raw_body, now_ms / 1_000, 300).is_ok();
+    let delivery_id = new_delivery_id(now_ms);
     let status = if verified {
         StatusCode::OK
     } else {
         StatusCode::UNAUTHORIZED
     };
+
+    let record = CapturedDelivery {
+        delivery_id: delivery_id.clone(),
+        provider,
+        verified,
+        received_at_ms: now_ms,
+        target_status: Some(status.as_u16()),
+        target_duration_ms: Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)),
+        headers,
+        raw_body,
+    };
+    let recorded = store
+        .lock()
+        .map_err(|_| "capture store lock poisoned".to_owned())
+        .and_then(|mut guard| guard.record(&record).map_err(|err| err.to_string()));
+    if let Err(err) = recorded {
+        eprintln!("hookloom: failed to record capture {delivery_id}: {err}");
+    }
+
     Ok(json_reply(
         status,
         &json!({ "deliveryId": delivery_id, "verified": verified }),
@@ -352,9 +358,13 @@ fn seed_captures(store: &mut CaptureStore) -> Result<(), HookloomError> {
 }
 
 fn unix_now_sec() -> i64 {
+    unix_now_ms() / 1_000
+}
+
+fn unix_now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 fn json_reply(status: StatusCode, payload: &serde_json::Value) -> Response<Full<Bytes>> {
