@@ -1,99 +1,95 @@
-export interface WebhookIngressEnvelope {
-  readonly type: 'webhook_ingress';
-  readonly deliveryId: string;
+import { DurableObject } from 'cloudflare:workers';
+
+import { TunnelRoom } from './room.js';
+import { handleRelayRequest, parseRelayRoute, type RelayEnv } from './router.js';
+
+export { encodeBytesToBase64, parseClientEnvelope } from './protocol.js';
+export type {
+  BindEndpointEnvelope,
+  ClientEnvelope,
+  ForwardAckEnvelope,
+  PingEnvelope,
+  PongEnvelope,
+  WebhookIngressEnvelope,
+} from './protocol.js';
+export { TunnelRoom } from './room.js';
+export { handleRelayRequest, parseRelayRoute } from './router.js';
+export type { RelayEnv } from './router.js';
+
+type Env = RelayEnv<DurableObjectId>;
+
+interface SocketAttachment {
   readonly endpointId: string;
-  readonly method: string;
-  readonly headers: Readonly<Record<string, string>>;
-  readonly bodyBase64: string;
-  readonly receivedAtMs: number;
+  readonly connectedAtMs: number;
 }
 
-export interface TunnelSink {
-  send(serializedJson: string): void;
-}
-
-export interface DurableNamespaceStub {
-  fetch(request: Request): Promise<Response>;
-}
-
-export interface DurableNamespaceBinding {
-  idFromName(name: string): unknown;
-  get(id: unknown): DurableNamespaceStub;
-}
-
-export interface RelayEnv {
-  readonly TUNNEL_HUB: DurableNamespaceBinding;
-  readonly HOOKLOOM_RELAY_TOKEN?: string;
-}
-
-export function encodeBytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (const byte of bytes) {
-    binary += String.fromCharCode(byte);
-  }
-  return btoa(binary);
+function isSocketAttachment(value: unknown): value is SocketAttachment {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'endpointId' in value &&
+    typeof value.endpointId === 'string'
+  );
 }
 
 /**
- * Pure relay coordinator logic shared between the Durable Object class and unit tests.
+ * One Durable Object per endpoint ID. CLIs attach through hibernatable WebSockets, so an idle
+ * tunnel costs no duration charges; ingress requests keep the object awake while they wait for a
+ * `forward_ack`.
  */
-export class EndpointRelayCoordinator {
-  private readonly endpointId: string;
-  private readonly sinks = new Set<TunnelSink>();
+export class TunnelEndpointRoom extends DurableObject<Env> {
+  private readonly room: TunnelRoom;
 
-  constructor(endpointId: string) {
-    this.endpointId = endpointId;
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.room = new TunnelRoom({ sockets: () => ctx.getWebSockets() });
   }
 
-  attach(sink: TunnelSink): () => void {
-    this.sinks.add(sink);
-    return () => {
-      this.sinks.delete(sink);
-    };
-  }
+  override async fetch(request: Request): Promise<Response> {
+    const route = parseRelayRoute(new URL(request.url).pathname);
+    if (!route) return Response.json({ error: 'not_found' }, { status: 404 });
 
-  connectedCliCount(): number {
-    return this.sinks.size;
-  }
-
-  forwardWebhook(
-    deliveryId: string,
-    method: string,
-    headers: Readonly<Record<string, string>>,
-    rawBody: Uint8Array,
-    receivedAtMs: number,
-  ): { readonly deliveredTo: number; readonly envelope: WebhookIngressEnvelope } {
-    const envelope: WebhookIngressEnvelope = {
-      type: 'webhook_ingress',
-      deliveryId,
-      endpointId: this.endpointId,
-      method,
-      headers,
-      bodyBase64: encodeBytesToBase64(rawBody),
-      receivedAtMs,
-    };
-    const payload = JSON.stringify(envelope);
-    for (const sink of this.sinks) {
-      sink.send(payload);
+    if (route.kind === 'ingest') {
+      return this.room.ingest(route.endpointId, request);
     }
-    return { deliveredTo: this.sinks.size, envelope };
+
+    const { 0: client, 1: server } = new WebSocketPair();
+    const attachment: SocketAttachment = {
+      endpointId: route.endpointId,
+      connectedAtMs: Date.now(),
+    };
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment(attachment);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  override webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
+    const attachment: unknown = ws.deserializeAttachment();
+    if (!isSocketAttachment(attachment)) {
+      ws.close(1011, 'missing_attachment');
+      return;
+    }
+    this.room.handleMessage(ws, attachment.endpointId, message);
+  }
+
+  override webSocketClose(ws: WebSocket, code: number, reason: string): void {
+    this.room.handleClose(ws);
+    try {
+      // The runtime auto-replies to Close frames on compatibility dates >= 2026-04-07; echoing the
+      // code keeps older dates correct and is a no-op otherwise.
+      ws.close(code === 1005 ? 1000 : code, reason);
+    } catch {
+      // Already closed.
+    }
+  }
+
+  override webSocketError(ws: WebSocket): void {
+    this.room.handleClose(ws);
   }
 }
 
 export default {
-  async fetch(request: Request, env: RelayEnv): Promise<Response> {
-    const url = new URL(request.url);
-    if (url.pathname === '/healthz') {
-      return Response.json({ ok: true, service: 'hookloom-relay' });
-    }
-
-    const match = /^\/ingest\/([a-zA-Z0-9_-]+)$/.exec(url.pathname);
-    const endpointId = match?.[1];
-    if (!endpointId) {
-      return Response.json({ error: 'not_found' }, { status: 404 });
-    }
-
-    const id = env.TUNNEL_HUB.idFromName(endpointId);
-    return env.TUNNEL_HUB.get(id).fetch(request);
+  fetch(request, env) {
+    return handleRelayRequest(request, env);
   },
-};
+} satisfies ExportedHandler<Env>;

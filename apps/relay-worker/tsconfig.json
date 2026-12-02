@@ -1,7 +1,9 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "lib": ["ES2024", "DOM"],
+    "lib": ["ES2024"],
+    "types": ["@cloudflare/workers-types"],
+    "resolveJsonModule": true,
     "noEmit": true
   },
   "include": ["src/**/*.ts", "test/**/*.ts"]

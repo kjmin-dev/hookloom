@@ -5,11 +5,15 @@
   "description": "Self-hosted Cloudflare Worker + Durable Object WebSocket webhook tunnel relay.",
   "type": "module",
   "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
     "typecheck": "tsrs --noEmit"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "catalog:",
     "tsrs": "catalog:",
     "typescript": "catalog:",
-    "vitest": "catalog:"
+    "vitest": "catalog:",
+    "wrangler": "catalog:"
   }
 }

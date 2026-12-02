@@ -1,0 +1,5 @@
+{
+  "type": "bind_endpoint",
+  "endpoint_id": "ep_stripe_dev",
+  "client_version": "0.1.0"
+}

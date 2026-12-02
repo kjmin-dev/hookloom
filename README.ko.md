@@ -12,13 +12,13 @@
 
 ## 구성
 
-| 경로                   | 스택                                                | 역할                                                                                |
-| ---------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `crates/hookloom-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | 4대 프로바이더 상수 시간 HMAC 서명·검증, `CaptureStore`, 카오스 플래너              |
-| `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` CLI 및 로컬 HTTP 와이어탭 (`listen`, `sign`, `chaos-plan`, `seed`)       |
-| `packages/codegen`     | TypeScript 7.1 (`tsrs`)                             | `@hookloom/codegen` 다중 샘플 Zod 스키마 추론기 및 Vitest 멱등성 회귀 테스트 생성기 |
-| `apps/relay-worker`    | Cloudflare Workers, Durable Objects, TypeScript 7.1 | 원클릭 셀프호스트 WebSocket 엣지 릴레이                                             |
-| `apps/console`         | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | 웹훅 캡처 보트, 실시간 Zod/Vitest 코드젠 프리뷰, 응답 지연 차트 콘솔                |
+| 경로                   | 스택                                                | 역할                                                                                     |
+| ---------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `crates/hookloom-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | 4대 프로바이더 상수 시간 HMAC 서명·검증, `CaptureStore`, 카오스 플래너                   |
+| `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` CLI 및 로컬 HTTP 와이어탭 (`listen`, `connect`, `sign`, `chaos-plan`, `seed`) |
+| `packages/codegen`     | TypeScript 7.1 (`tsrs`)                             | `@hookloom/codegen` 다중 샘플 Zod 스키마 추론기 및 Vitest 멱등성 회귀 테스트 생성기      |
+| `apps/relay-worker`    | Cloudflare Workers, Durable Objects, TypeScript 7.1 | 원클릭 셀프호스트 WebSocket 엣지 릴레이                                                  |
+| `apps/console`         | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | 웹훅 캡처 보트, 실시간 Zod/Vitest 코드젠 프리뷰, 응답 지연 차트 콘솔                     |
 
 ## 시작하기
 
@@ -27,6 +27,33 @@ mise trust
 mise install
 mise run check
 ```
+
+## 내 릴레이로 실제 웹훅 받기
+
+릴레이 Worker를 본인 Cloudflare 계정에 배포하고 토큰을 등록합니다.
+
+```sh
+cd apps/relay-worker
+pnpm exec wrangler deploy
+openssl rand -hex 32 | tee /dev/stderr | pnpm exec wrangler secret put HOOKLOOM_RELAY_TOKEN
+```
+
+같은 토큰으로 CLI를 연결하고, 출력된 ingest URL(`https://<relay>/ingest/<endpoint>`)을 프로바이더 웹훅 주소로 등록합니다.
+
+```sh
+export HOOKLOOM_RELAY_TOKEN=<token>
+cargo run -p hookloom -- connect \
+  --relay wss://hookloom-relay.<account>.workers.dev \
+  --endpoint stripe-dev \
+  --forward http://localhost:3000/webhooks/stripe \
+  --secret whsec_...
+```
+
+웹훅은 프로바이더가 보낸 바이트와 헤더 그대로 로컬 앱에 전달됩니다. 릴레이는 로컬 앱의 응답 코드를 프로바이더에 그대로 돌려주고, CLI는 전달 내역·응답 코드·지연 시간을 `hookloom.db`에 기록합니다. `--secret`은 선택 사항으로, 캡처에 서명 검증 여부를 표시하는 용도입니다. 라우트, 메시지 형식, 실패 시 응답 코드는 [설계 문서](docs/design.md#5-tunnel-protocol)에 정리되어 있습니다.
+
+릴레이·CLI·HMAC 검증 타깃 전체 경로를 로컬 workerd에서 확인하려면 `mise run e2e:tunnel`을 실행합니다.
+
+콘솔(`pnpm dev:console`)은 `hookloom listen` 또는 `hookloom connect`가 띄우는 `http://127.0.0.1:4242/api/captures`를 같은 출처 프록시로 읽습니다. 다른 주소는 `HOOKLOOM_API`로 지정하고, CLI가 실행 중이 아니면 데모 데이터를 보여줍니다.
 
 ## 라이선스
 

@@ -12,6 +12,7 @@
 | `apps/relay-worker`    | `@hookloom/relay-worker`: Cloudflare Worker + Durable Object WebSocket tunnel relay                                                            |
 | `apps/console`         | `@hookloom/console`: interactive capture, chaos, and codegen UI                                                                                |
 | `docs/design.md`       | Canonical cryptographic, raw-byte, tunnel, and chaos design                                                                                    |
+| `fixtures/tunnel`      | Wire-format fixtures for `TunnelEnvelope`; the Rust and TypeScript tests both check against them                                               |
 
 ## Engineering invariants
 
@@ -21,12 +22,13 @@
 
 ## Commands
 
-| Task                       | Command                    |
-| -------------------------- | -------------------------- |
-| Install JS dependencies    | `mise run install`         |
-| Format Rust and TypeScript | `mise run fmt`             |
-| Run all CI checks locally  | `mise run check`           |
-| Run only Rust checks       | `mise run check:rust`      |
-| Run only TypeScript checks | `mise run check:js`        |
-| Verify Markdown links      | `mise run check:docs`      |
-| Validate GitHub workflows  | `mise run check:workflows` |
+| Task                         | Command                    |
+| ---------------------------- | -------------------------- |
+| Install JS dependencies      | `mise run install`         |
+| Format Rust and TypeScript   | `mise run fmt`             |
+| Run all CI checks locally    | `mise run check`           |
+| Run only Rust checks         | `mise run check:rust`      |
+| Run only TypeScript checks   | `mise run check:js`        |
+| Verify Markdown links        | `mise run check:docs`      |
+| Validate GitHub workflows    | `mise run check:workflows` |
+| Tunnel end-to-end on workerd | `mise run e2e:tunnel`      |

@@ -7,6 +7,7 @@
 /.mise/
 /.wrangler/
 /apps/*/.wrangler/
+.dev.vars
 /mise.local.toml
 *.tsbuildinfo
 *.db

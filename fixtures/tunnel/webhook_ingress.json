@@ -1,0 +1,12 @@
+{
+  "type": "webhook_ingress",
+  "delivery_id": "del_fixture_01",
+  "endpoint_id": "ep_stripe_dev",
+  "method": "POST",
+  "headers": {
+    "content-type": "application/json",
+    "stripe-signature": "t=1764590000,v1=00ff"
+  },
+  "body_base64": "eyJpZCI6ImV2dF8xIiwgICJhbW91bnQiIDogNDkwMDAsImN1cnJlbmN5Ijoi4oKpIn0K",
+  "received_at_ms": 1764590000123
+}

@@ -1,83 +1,149 @@
 import { generateVitestIdempotencySuite, inferZodSchemaSource } from '@hookloom/codegen';
-import { createChart } from '@lumen-ticks/core';
+import { createChart, type ChartApi, type SeriesApi } from '@lumen-ticks/core';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
-interface DemoCapture {
-  readonly id: string;
-  readonly provider: 'stripe' | 'paddle' | 'github' | 'standard_webhooks';
-  readonly eventName: string;
-  readonly verified: boolean;
-  readonly durationMs: number;
-  readonly timeMs: number;
-  readonly payload: Record<string, unknown>;
+import {
+  dominantEvent,
+  latencyPoints,
+  parseCapturesResponse,
+  schemaNameFor,
+  type CaptureRecord,
+} from './captures.js';
+import { DEMO_CAPTURES } from './demo.js';
+
+/** Served by `hookloom listen` / `hookloom connect`; the Vite dev server proxies it same-origin. */
+const CAPTURES_URL = '/api/captures?limit=200';
+const POLL_MS = 3_000;
+
+type Feed =
+  | { readonly source: 'loading'; readonly captures: readonly CaptureRecord[] }
+  | { readonly source: 'live'; readonly captures: readonly CaptureRecord[] }
+  | {
+      readonly source: 'demo';
+      readonly captures: readonly CaptureRecord[];
+      readonly reason: string;
+    };
+
+function sameCaptures(a: readonly CaptureRecord[], b: readonly CaptureRecord[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((c, i) => c.id === b[i]?.id && c.targetStatus === b[i]?.targetStatus)
+  );
 }
 
-const CAPTURES: readonly DemoCapture[] = [
-  {
-    id: 'del_01jdx_a',
-    provider: 'stripe',
-    eventName: 'customer.subscription.updated',
-    verified: true,
-    durationMs: 22,
-    timeMs: 1_764_590_001_000,
-    payload: { id: 'evt_1', livemode: true, plan: 'pro', cancelAt: null },
-  },
-  {
-    id: 'del_01jdx_b',
-    provider: 'stripe',
-    eventName: 'customer.subscription.updated',
-    verified: true,
-    durationMs: 38,
-    timeMs: 1_764_590_002_000,
-    payload: { id: 'evt_2', livemode: true, plan: 'team', cancelAt: 1_766_000_000, coupon: 'BF26' },
-  },
-  {
-    id: 'del_01jdx_c',
-    provider: 'paddle',
-    eventName: 'transaction.completed',
-    verified: false,
-    durationMs: 4,
-    timeMs: 1_764_590_003_000,
-    payload: { event_id: 'ntf_9', status: 'completed', currency_code: 'KRW', total: 49000 },
-  },
-];
-
-export function App() {
-  const [activeTab, setActiveTab] = useState<'zod' | 'vitest'>('zod');
-  const [chaosCopies, setChaosCopies] = useState(8);
-  const chartRef = useRef<HTMLDivElement | null>(null);
-
-  const stripeSamples = useMemo(
-    () => CAPTURES.filter((c) => c.provider === 'stripe').map((c) => c.payload),
-    [],
-  );
-
-  const zodOutput = useMemo(
-    () => inferZodSchemaSource('StripeSubscriptionUpdated', stripeSamples),
-    [stripeSamples],
-  );
-
-  const vitestOutput = useMemo(
-    () =>
-      generateVitestIdempotencySuite({
-        provider: 'stripe',
-        eventName: 'customer.subscription.updated',
-        sampleRawBody: JSON.stringify(CAPTURES[0]?.payload ?? {}),
-      }),
-    [],
-  );
+function useCaptureFeed(): Feed {
+  const [feed, setFeed] = useState<Feed>({ source: 'loading', captures: [] });
 
   useEffect(() => {
-    const el = chartRef.current;
-    if (!el) return undefined;
-    const chart = createChart(el, { worker: false, theme: 'dark', height: 180 });
-    const hist = chart.addSeries('histogram');
-    hist.setData(CAPTURES.map((c) => ({ time: c.timeMs, value: c.durationMs })));
-    chart.timeScale().fitContent();
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const poll = async () => {
+      try {
+        const res = await fetch(CAPTURES_URL, { signal: controller.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const captures = parseCapturesResponse(await res.json());
+        setFeed((prev) =>
+          prev.source === 'live' && sameCaptures(prev.captures, captures)
+            ? prev
+            : { source: 'live', captures },
+        );
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        const reason = err instanceof Error ? err.message : String(err);
+        setFeed((prev) =>
+          prev.source === 'demo' && prev.reason === reason
+            ? prev
+            : { source: 'demo', captures: DEMO_CAPTURES, reason },
+        );
+      }
+      if (!controller.signal.aborted) timer = setTimeout(() => void poll(), POLL_MS);
+    };
+    void poll();
+
     return () => {
+      controller.abort();
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, []);
+
+  return feed;
+}
+
+function StatusBadge({ capture }: { readonly capture: CaptureRecord }) {
+  const status = capture.targetStatus;
+  const ok = status !== null && status >= 200 && status < 300;
+  return (
+    <span
+      className={`rounded px-2 py-0.5 font-mono text-xs ${
+        status === null
+          ? 'bg-zinc-800 text-zinc-400'
+          : ok
+            ? 'bg-emerald-500/20 text-emerald-300'
+            : 'bg-rose-500/20 text-rose-300'
+      }`}
+    >
+      {status ?? '—'}
+      {capture.durationMs !== null ? ` · ${capture.durationMs} ms` : ''}
+    </span>
+  );
+}
+
+export function App() {
+  const feed = useCaptureFeed();
+  const captures = feed.captures;
+  const [activeTab, setActiveTab] = useState<'zod' | 'vitest'>('zod');
+  const [chaosCopies, setChaosCopies] = useState(8);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const chartHostRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<{ chart: ChartApi; series: SeriesApi<'histogram'> } | null>(null);
+
+  const selected = captures.find((c) => c.id === selectedId) ?? captures[0] ?? null;
+  const focus = useMemo(() => dominantEvent(captures), [captures]);
+  const focusCaptures = useMemo(
+    () =>
+      focus
+        ? captures.filter((c) => c.provider === focus.provider && c.eventName === focus.eventName)
+        : [],
+    [captures, focus],
+  );
+
+  const zodOutput = useMemo(() => {
+    if (!focus) return '// No captures yet.';
+    const samples = focusCaptures.flatMap((c) => (c.payload ? [c.payload] : []));
+    if (samples.length === 0) return '// The captured bodies for this event are not JSON objects.';
+    return inferZodSchemaSource(schemaNameFor(focus.provider, focus.eventName), samples);
+  }, [focus, focusCaptures]);
+
+  const vitestOutput = useMemo(() => {
+    const sample = focusCaptures[0];
+    if (!focus || !sample) return '// No captures yet.';
+    return generateVitestIdempotencySuite({
+      provider: focus.provider,
+      eventName: focus.eventName,
+      sampleRawBody: sample.rawBody,
+    });
+  }, [focus, focusCaptures]);
+
+  const points = useMemo(() => latencyPoints(captures), [captures]);
+
+  useEffect(() => {
+    const el = chartHostRef.current;
+    if (!el) return undefined;
+    const chart = createChart(el, { worker: false, theme: 'dark' });
+    chartRef.current = { chart, series: chart.addSeries('histogram') };
+    return () => {
+      chartRef.current = null;
       chart.destroy();
     };
   }, []);
+
+  useEffect(() => {
+    const current = chartRef.current;
+    if (!current) return;
+    current.series.setData(points);
+    current.chart.timeScale().fitContent();
+  }, [points]);
 
   return (
     <div className="mx-auto max-w-6xl space-y-6 p-6">
@@ -103,44 +169,85 @@ export function App() {
         </div>
       </header>
 
+      <div
+        role="status"
+        className={`rounded-lg border px-4 py-2 font-mono text-xs ${
+          feed.source === 'live'
+            ? 'border-emerald-800 bg-emerald-950/40 text-emerald-300'
+            : 'border-amber-800 bg-amber-950/30 text-amber-300'
+        }`}
+      >
+        {feed.source === 'live' &&
+          `live · ${captures.length} capture${captures.length === 1 ? '' : 's'} from the local capture vault`}
+        {feed.source === 'loading' && 'connecting to the local capture API…'}
+        {feed.source === 'demo' &&
+          `demo data · no capture API (${feed.reason}). Run \`hookloom listen\` or \`hookloom connect\` (API on 127.0.0.1:4242, or set HOOKLOOM_API).`}
+      </div>
+
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
         <h2 className="mb-2 text-sm font-medium text-zinc-300">
           Target Handler Delivery Latency (ms · @lumen-ticks/core)
         </h2>
-        <div ref={chartRef} className="w-full overflow-hidden rounded-lg" />
+        {/* The chart auto-sizes to this element, so it needs an explicit height. */}
+        <div ref={chartHostRef} className="h-[180px] w-full overflow-hidden rounded-lg" />
       </section>
 
       <div className="grid gap-6 lg:grid-cols-2">
         <section className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
           <h2 className="text-sm font-medium text-zinc-300">Captured Raw-Byte Deliveries</h2>
-          {CAPTURES.map((item) => (
-            <div
-              key={item.id}
-              className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950/70 px-3.5 py-2.5 text-sm"
-            >
-              <div>
-                <span className="mr-2 font-mono text-xs uppercase text-amber-300">
-                  {item.provider}
-                </span>
-                <span className="font-medium text-zinc-100">{item.eventName}</span>
-                <p className="font-mono text-xs text-zinc-500">{item.id}</p>
-              </div>
-              <span
-                className={`rounded px-2 py-0.5 font-mono text-xs ${
-                  item.verified
-                    ? 'bg-emerald-500/20 text-emerald-300'
-                    : 'bg-rose-500/20 text-rose-300'
+          {captures.length === 0 && (
+            <p className="text-sm text-zinc-500">No deliveries captured yet.</p>
+          )}
+          <div className="max-h-96 space-y-2 overflow-auto">
+            {captures.map((item) => (
+              <button
+                type="button"
+                key={item.id}
+                onClick={() => setSelectedId(item.id)}
+                className={`flex w-full items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-left text-sm ${
+                  selected?.id === item.id
+                    ? 'border-amber-600 bg-zinc-900'
+                    : 'border-zinc-800 bg-zinc-950/70'
                 }`}
               >
-                {item.verified ? 'HMAC OK' : 'INVALID SIG'}
-              </span>
-            </div>
-          ))}
+                <div className="min-w-0">
+                  <span className="mr-2 font-mono text-xs uppercase text-amber-300">
+                    {item.provider}
+                  </span>
+                  <span className="font-medium text-zinc-100">{item.eventName}</span>
+                  <p className="truncate font-mono text-xs text-zinc-500">{item.id}</p>
+                </div>
+                <div className="flex shrink-0 flex-col items-end gap-1">
+                  <StatusBadge capture={item} />
+                  <span
+                    className={`font-mono text-[10px] ${
+                      item.verified ? 'text-emerald-400' : 'text-zinc-500'
+                    }`}
+                  >
+                    {item.verified ? 'HMAC OK' : 'NOT VERIFIED'}
+                  </span>
+                </div>
+              </button>
+            ))}
+          </div>
+          {selected && (
+            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-zinc-950 p-3 font-mono text-xs text-zinc-300">
+              {selected.rawBody}
+            </pre>
+          )}
         </section>
 
         <section className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-medium text-zinc-300">Live @hookloom/codegen Output</h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-medium text-zinc-300">
+              Live @hookloom/codegen Output
+              {focus && (
+                <span className="ml-2 font-mono text-xs text-zinc-500">
+                  {focus.eventName} · {focusCaptures.length} sample
+                  {focusCaptures.length === 1 ? '' : 's'}
+                </span>
+              )}
+            </h2>
             <div className="flex gap-2">
               <button
                 type="button"

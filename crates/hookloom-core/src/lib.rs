@@ -63,6 +63,22 @@ impl Provider {
             _ => None,
         }
     }
+
+    /// Infers the signing scheme from the signature header a delivery carries (case-insensitive).
+    pub fn detect(headers: &BTreeMap<String, String>) -> Option<Self> {
+        let has = |name: &str| headers.keys().any(|k| k.eq_ignore_ascii_case(name));
+        if has("stripe-signature") {
+            Some(Self::Stripe)
+        } else if has("paddle-signature") {
+            Some(Self::Paddle)
+        } else if has("x-hub-signature-256") {
+            Some(Self::Github)
+        } else if has("webhook-signature") {
+            Some(Self::StandardWebhooks)
+        } else {
+            None
+        }
+    }
 }
 
 /// Pure-Rust RFC 2104 HMAC-SHA256 over raw payload bytes.
@@ -395,6 +411,9 @@ pub fn build_chaos_schedule(
 }
 
 /// Shared WebSocket wire envelope between `hookloom` CLI and `apps/relay-worker` Durable Object.
+///
+/// Wire format: an internally tagged JSON object with snake_case `type` and field names, pinned for
+/// both languages by `fixtures/tunnel/*.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TunnelEnvelope {
@@ -421,6 +440,18 @@ pub enum TunnelEnvelope {
     Pong {
         ts_ms: i64,
     },
+}
+
+impl TunnelEnvelope {
+    /// Decodes a `webhook_ingress` `body_base64` field back into the exact bytes the relay received.
+    pub fn decode_body(body_base64: &str) -> Result<Vec<u8>, HookloomError> {
+        Ok(BASE64.decode(body_base64)?)
+    }
+
+    /// Encodes exact raw bytes for a `body_base64` field.
+    pub fn encode_body(raw_body: &[u8]) -> String {
+        BASE64.encode(raw_body)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -599,5 +630,53 @@ mod tests {
 
         let rows = store.list_recent(10).expect("list");
         assert_eq!(rows[0].raw_body, exact_bytes);
+    }
+
+    #[test]
+    fn tunnel_envelopes_match_the_shared_wire_fixtures() {
+        for raw in [
+            include_str!("../../../fixtures/tunnel/webhook_ingress.json"),
+            include_str!("../../../fixtures/tunnel/forward_ack.json"),
+            include_str!("../../../fixtures/tunnel/bind_endpoint.json"),
+            include_str!("../../../fixtures/tunnel/ping.json"),
+        ] {
+            let fixture: serde_json::Value = serde_json::from_str(raw).expect("fixture json");
+            let envelope: TunnelEnvelope = serde_json::from_str(raw).expect("envelope");
+            assert_eq!(serde_json::to_value(&envelope).expect("serialize"), fixture);
+        }
+
+        let ingress: TunnelEnvelope = serde_json::from_str(include_str!(
+            "../../../fixtures/tunnel/webhook_ingress.json"
+        ))
+        .expect("ingress");
+        let TunnelEnvelope::WebhookIngress { body_base64, .. } = ingress else {
+            panic!("expected webhook_ingress");
+        };
+        assert_eq!(
+            TunnelEnvelope::decode_body(&body_base64).expect("decode"),
+            "{\"id\":\"evt_1\",  \"amount\" : 49000,\"currency\":\"\u{20a9}\"}\n".as_bytes()
+        );
+    }
+
+    #[test]
+    fn detects_provider_from_signature_headers() {
+        let with = |name: &str| BTreeMap::from([(name.to_owned(), "x".to_owned())]);
+        assert_eq!(
+            Provider::detect(&with("Stripe-Signature")),
+            Some(Provider::Stripe)
+        );
+        assert_eq!(
+            Provider::detect(&with("paddle-signature")),
+            Some(Provider::Paddle)
+        );
+        assert_eq!(
+            Provider::detect(&with("X-Hub-Signature-256")),
+            Some(Provider::Github)
+        );
+        assert_eq!(
+            Provider::detect(&with("webhook-signature")),
+            Some(Provider::StandardWebhooks)
+        );
+        assert_eq!(Provider::detect(&with("content-type")), None);
     }
 }
