@@ -1,0 +1,96 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  deriveEventName,
+  dominantEvent,
+  latencyPoints,
+  parseCapturesResponse,
+  schemaNameFor,
+} from '../src/captures.js';
+
+function b64(text: string): string {
+  return btoa(String.fromCharCode(...new TextEncoder().encode(text)));
+}
+
+const stripeRaw = '{"id":"evt_1",  "type":"invoice.paid","currency":"₩"}';
+
+const stripeRow = {
+  delivery_id: 'del_2',
+  provider: 'stripe',
+  verified: true,
+  received_at_ms: 2_000,
+  target_status: 200,
+  target_duration_ms: 12,
+  headers: { 'stripe-signature': 't=1,v1=ab' },
+  raw_body_base64: b64(stripeRaw),
+};
+
+const githubRow = {
+  delivery_id: 'del_1',
+  provider: 'github',
+  verified: false,
+  received_at_ms: 2_000,
+  target_status: null,
+  target_duration_ms: null,
+  headers: { 'X-GitHub-Event': 'pull_request' },
+  raw_body_base64: b64('{"action":"opened"}'),
+};
+
+const apiResponse = {
+  captures: [
+    stripeRow,
+    githubRow,
+    { delivery_id: 'del_bad', provider: 'mailgun', raw_body_base64: '', received_at_ms: 1 },
+    'garbage',
+  ],
+};
+
+describe('console capture feed', () => {
+  it('parses /api/captures rows, keeping exact raw text and dropping malformed rows', () => {
+    const captures = parseCapturesResponse(apiResponse);
+    expect(captures.map((c) => c.id)).toEqual(['del_2', 'del_1']);
+    const [stripe, github] = captures;
+    expect(stripe?.rawBody).toBe(stripeRaw);
+    expect(stripe?.payload).toEqual({ id: 'evt_1', type: 'invoice.paid', currency: '₩' });
+    expect(stripe?.eventName).toBe('invoice.paid');
+    expect(stripe?.durationMs).toBe(12);
+    expect(github?.eventName).toBe('pull_request.opened');
+    expect(github?.targetStatus).toBeNull();
+    expect(() => parseCapturesResponse({ nope: [] })).toThrow('unexpected /api/captures response');
+  });
+
+  it('derives provider-specific event names', () => {
+    expect(deriveEventName('paddle', {}, { event_type: 'transaction.completed' })).toBe(
+      'transaction.completed',
+    );
+    expect(deriveEventName('standard_webhooks', {}, { type: 'user.created' })).toBe('user.created');
+    expect(deriveEventName('stripe', {}, null)).toBe('stripe.unknown');
+    expect(deriveEventName('github', { 'x-github-event': 'push' }, {})).toBe('push');
+  });
+
+  it('picks the most frequent event for codegen and names the schema', () => {
+    const captures = parseCapturesResponse({
+      captures: [stripeRow, { ...stripeRow, delivery_id: 'del_3' }, githubRow],
+    });
+    expect(dominantEvent(captures)).toEqual({ provider: 'stripe', eventName: 'invoice.paid' });
+    expect(dominantEvent([])).toBeNull();
+    expect(schemaNameFor('stripe', 'invoice.paid')).toBe('StripeInvoicePaid');
+    expect(schemaNameFor('github', 'pull_request.opened')).toBe('GithubPullRequestOpened');
+  });
+
+  it('builds strictly increasing latency points from captures with timings', () => {
+    const captures = parseCapturesResponse({
+      captures: [
+        { ...stripeRow, delivery_id: 'a', received_at_ms: 5_000, target_duration_ms: 3 },
+        { ...stripeRow, delivery_id: 'b', received_at_ms: 5_000, target_duration_ms: 4 },
+        { ...stripeRow, delivery_id: 'c', received_at_ms: 1_000, target_duration_ms: 9 },
+        githubRow,
+      ],
+    });
+    expect(latencyPoints(captures)).toEqual([
+      { time: 1_000, value: 9 },
+      { time: 5_000, value: 3 },
+      { time: 5_001, value: 4 },
+    ]);
+  });
+});
