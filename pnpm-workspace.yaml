@@ -2,7 +2,12 @@ packages:
   - packages/*
   - apps/*
 
+allowBuilds:
+  esbuild: true
+  workerd: true
+
 catalog:
+  '@cloudflare/workers-types': ^5.20261129.1
   '@lumen-ticks/core': ^0.1.0
   '@tailwindcss/vite': ^4.3.5
   '@types/node': ^26.6.6
@@ -16,3 +21,4 @@ catalog:
   typescript: 7.1.0-beta
   vite: ^8.3.8
   vitest: ^5.1.0
+  wrangler: ^4.170.0

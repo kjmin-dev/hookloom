@@ -1,0 +1,6 @@
+{
+  "type": "forward_ack",
+  "delivery_id": "del_fixture_01",
+  "status_code": 200,
+  "duration_ms": 17
+}
