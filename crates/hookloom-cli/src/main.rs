@@ -1,4 +1,5 @@
 mod api;
+mod outbound;
 mod tunnel;
 
 use std::collections::BTreeMap;
@@ -72,9 +73,14 @@ enum Command {
         /// Relay base URL, e.g. `wss://hookloom-relay.<account>.workers.dev`.
         #[arg(long, env = "HOOKLOOM_RELAY_URL")]
         relay: String,
-        /// Local URL that receives every delivery, e.g. `http://localhost:3000/webhooks/stripe`.
+        /// Local URL that receives every delivery, e.g. `http://localhost:3000/webhooks/stripe`
+        /// (`https://` works too).
         #[arg(long)]
         forward: String,
+        /// PEM file with extra CA certificates to trust for an `https://` forward target, such as
+        /// a self-signed or mkcert development certificate.
+        #[arg(long)]
+        forward_ca: Option<PathBuf>,
         /// Endpoint ID; webhook senders post to `<relay>/ingest/<endpoint>`.
         #[arg(long, env = "HOOKLOOM_ENDPOINT", default_value = "default")]
         endpoint: String,
@@ -186,6 +192,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Command::Connect {
             relay,
             forward,
+            forward_ca,
             endpoint,
             token,
             provider,
@@ -197,6 +204,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         } => {
             let provider = provider.as_deref().map(parse_provider).transpose()?;
             let mut config = tunnel::TunnelConfig::new(&relay, &endpoint, token, &forward)?;
+            config.forward_ca = forward_ca;
             config.provider = provider;
             config.secret = secret.filter(|s| !s.is_empty());
             config.forward_timeout = Duration::from_secs(forward_timeout_sec.max(1));
