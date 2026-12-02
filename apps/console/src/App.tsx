@@ -3,6 +3,7 @@ import { createChart, type ChartApi, type SeriesApi } from '@lumen-ticks/core';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import {
+  chaosRunCommand,
   dominantEvent,
   latencyPoints,
   parseCapturesResponse,
@@ -126,6 +127,7 @@ export function App() {
   }, [focus, focusCaptures]);
 
   const points = useMemo(() => latencyPoints(captures), [captures]);
+  const chaosCommand = selected ? chaosRunCommand(selected.id, chaosCopies) : null;
 
   useEffect(() => {
     const el = chartHostRef.current;
@@ -234,6 +236,17 @@ export function App() {
             <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-zinc-950 p-3 font-mono text-xs text-zinc-300">
               {selected.rawBody}
             </pre>
+          )}
+          {chaosCommand && (
+            <div className="space-y-1">
+              <p className="text-xs text-zinc-400">
+                Replay this capture as a {chaosCopies}x duplicate storm (exit 3 if the handler is
+                not idempotent):
+              </p>
+              <pre className="overflow-auto rounded-lg bg-zinc-950 p-3 font-mono text-xs text-amber-200">
+                {chaosCommand}
+              </pre>
+            </div>
           )}
         </section>
 

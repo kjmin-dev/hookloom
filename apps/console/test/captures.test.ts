@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  chaosRunCommand,
   deriveEventName,
   dominantEvent,
   latencyPoints,
@@ -92,5 +93,14 @@ describe('console capture feed', () => {
       { time: 5_000, value: 3 },
       { time: 5_001, value: 4 },
     ]);
+  });
+});
+
+describe('chaosRunCommand', () => {
+  it('replays the selected capture with the slider copy count', () => {
+    const command = chaosRunCommand('del_123_45_6', 12);
+    expect(command).toContain('--delivery del_123_45_6');
+    expect(command).toContain('--mode duplicate-storm --copies 12');
+    expect(command.split(' \\\n')).toHaveLength(5);
   });
 });
