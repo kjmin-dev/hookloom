@@ -48,3 +48,16 @@ jobs:
           install_args: rust
       - uses: Swatinem/rust-cache@v2
       - run: mise run check:rust
+
+  tunnel-e2e:
+    name: Tunnel end-to-end
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: node pnpm rust
+      - uses: Swatinem/rust-cache@v2
+      - run: mise run e2e:tunnel
+        env:
+          WRANGLER_SEND_METRICS: 'false'

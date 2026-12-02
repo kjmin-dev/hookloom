@@ -51,6 +51,11 @@ run = [
   "cargo test --workspace",
 ]
 
+[tasks."e2e:tunnel"]
+description = "Run relay Worker (wrangler dev) + hookloom connect + HMAC-verifying target end to end"
+depends = ["install"]
+run = "node scripts/e2e-tunnel.mjs"
+
 [tasks.check]
 description = "Run every check enforced in CI"
 depends = ["check:docs", "check:workflows", "check:js", "check:rust"]
