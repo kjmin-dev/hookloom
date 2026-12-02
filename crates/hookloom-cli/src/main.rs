@@ -1,9 +1,13 @@
+mod api;
+mod tunnel;
+
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use hookloom_core::{
@@ -63,11 +67,54 @@ enum Command {
         #[arg(long, default_value = "whsec_local_dev")]
         secret: String,
     },
+    /// Attach to a self-hosted relay and forward its webhooks, byte-for-byte, to a local URL.
+    Connect {
+        /// Relay base URL, e.g. `wss://hookloom-relay.<account>.workers.dev`.
+        #[arg(long, env = "HOOKLOOM_RELAY_URL")]
+        relay: String,
+        /// Local URL that receives every delivery, e.g. `http://localhost:3000/webhooks/stripe`.
+        #[arg(long)]
+        forward: String,
+        /// Endpoint ID; webhook senders post to `<relay>/ingest/<endpoint>`.
+        #[arg(long, env = "HOOKLOOM_ENDPOINT", default_value = "default")]
+        endpoint: String,
+        /// Relay token (`HOOKLOOM_RELAY_TOKEN` secret on the Worker). Prefer the environment variable.
+        #[arg(long, env = "HOOKLOOM_RELAY_TOKEN", hide_env_values = true)]
+        token: String,
+        /// Signature scheme for local verification; detected from headers when omitted.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Webhook signing secret used to mark captures as verified.
+        #[arg(long, env = "HOOKLOOM_WEBHOOK_SECRET", hide_env_values = true)]
+        secret: Option<String>,
+        /// SQLite capture vault.
+        #[arg(long, default_value = "hookloom.db")]
+        db: PathBuf,
+        /// Address for the console capture API (`GET /api/captures`).
+        #[arg(long, default_value = "127.0.0.1:4242")]
+        api: SocketAddr,
+        /// Do not start the console capture API.
+        #[arg(long)]
+        no_api: bool,
+        /// Seconds to wait for the local target before acknowledging 504.
+        #[arg(long, default_value_t = 25)]
+        forward_timeout_sec: u64,
+    },
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> ExitCode {
     let cli = Cli::parse();
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("hookloom: error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Command::Sign {
             provider,
@@ -130,8 +177,97 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
         }
+        Command::Connect {
+            relay,
+            forward,
+            endpoint,
+            token,
+            provider,
+            secret,
+            db,
+            api,
+            no_api,
+            forward_timeout_sec,
+        } => {
+            let provider = match provider.as_deref() {
+                None => None,
+                Some(raw) => Some(Provider::parse(raw).ok_or_else(|| {
+                    format!(
+                        "unknown provider `{raw}` (expected stripe, paddle, github, standard_webhooks)"
+                    )
+                })?),
+            };
+            let mut config = tunnel::TunnelConfig::new(&relay, &endpoint, token, &forward)?;
+            config.provider = provider;
+            config.secret = secret.filter(|s| !s.is_empty());
+            config.forward_timeout = Duration::from_secs(forward_timeout_sec.max(1));
+
+            let store = Arc::new(Mutex::new(CaptureStore::open(&db)?));
+            if !no_api {
+                spawn_capture_api(api, Arc::clone(&store)).await;
+            }
+            println!(
+                "hookloom: connecting {} (captures -> {})",
+                config.connect_url,
+                db.display()
+            );
+            if config.secret.is_none() {
+                println!(
+                    "hookloom: no --secret given; captures are recorded without signature verification"
+                );
+            }
+            let shutdown = async {
+                let _ = tokio::signal::ctrl_c().await;
+            };
+            tunnel::run_tunnel(config, Some(store), shutdown).await?;
+            println!("hookloom: tunnel closed");
+        }
     }
     Ok(())
+}
+
+/// Serves the console capture API in the background; a busy port only disables the API.
+async fn spawn_capture_api(addr: SocketAddr, store: Arc<Mutex<CaptureStore>>) {
+    let listener = match TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("hookloom: capture API disabled, cannot bind {addr}: {err}");
+            return;
+        }
+    };
+    println!(
+        "hookloom: capture API on http://{addr}{}",
+        api::CAPTURES_PATH
+    );
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let store = Arc::clone(&store);
+                    async move {
+                        let reply = if req.method() == Method::GET
+                            && req.uri().path() == api::CAPTURES_PATH
+                        {
+                            let (status, body) = api::captures_response(&req, &store);
+                            json_reply(status, &body)
+                        } else if req.method() == Method::GET && req.uri().path() == "/healthz" {
+                            json_reply(StatusCode::OK, &json!({"ok": true}))
+                        } else {
+                            json_reply(StatusCode::NOT_FOUND, &json!({"error": "not_found"}))
+                        };
+                        Ok::<_, Infallible>(reply)
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
 }
 
 async fn handle_wiretap(
@@ -142,6 +278,10 @@ async fn handle_wiretap(
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     if req.method() == Method::GET && req.uri().path() == "/healthz" {
         return Ok(json_reply(StatusCode::OK, &json!({"ok": true})));
+    }
+    if req.method() == Method::GET && req.uri().path() == api::CAPTURES_PATH {
+        let (status, body) = api::captures_response(&req, &store);
+        return Ok(json_reply(status, &body));
     }
 
     let mut headers = BTreeMap::new();
