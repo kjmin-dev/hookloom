@@ -163,3 +163,14 @@ export function schemaNameFor(provider: ProviderName, eventName: string): string
   const name = words.map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join('');
   return /^[A-Za-z]/.test(name) ? name : `Webhook${name}`;
 }
+
+/** The `hookloom chaos run` invocation that replays one capture as a duplicate storm. */
+export function chaosRunCommand(deliveryId: string, copies: number): string {
+  return [
+    'hookloom chaos run --db hookloom.db',
+    '  --target http://localhost:3000/webhooks',
+    `  --delivery ${deliveryId}`,
+    `  --mode duplicate-storm --copies ${copies}`,
+    '  --secret "$HOOKLOOM_WEBHOOK_SECRET"',
+  ].join(' \\\n');
+}

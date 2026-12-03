@@ -1,27 +1,23 @@
 //! `hookloom connect`: attaches to a self-hosted relay Durable Object over WebSocket, forwards each
-//! `webhook_ingress` body byte-for-byte to a local HTTP target, and reports the target's status and
+//! `webhook_ingress` body byte-for-byte to a local HTTP(S) target, and reports the target's status and
 //! latency back to the relay with `forward_ack`.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{Sink, SinkExt as _, StreamExt as _};
 use hookloom_core::{CaptureStore, CapturedDelivery, Provider, TunnelEnvelope, verify_webhook};
-use http::header::{AUTHORIZATION, HeaderName, HeaderValue, USER_AGENT};
-use http::{Method, Request, Uri};
-use http_body_util::{BodyExt as _, Full};
-use hyper::body::Bytes;
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
+use http::Uri;
+use http::header::{AUTHORIZATION, HeaderValue, USER_AGENT};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{self, Message};
 
-pub type HttpClient = Client<HttpConnector, Full<Bytes>>;
+use crate::outbound::{self, HttpClient, OutboundError};
 
 const USER_AGENT_VALUE: &str = concat!("hookloom/", env!("CARGO_PKG_VERSION"));
 
@@ -29,28 +25,16 @@ const USER_AGENT_VALUE: &str = concat!("hookloom/", env!("CARGO_PKG_VERSION"));
 /// inflation plus envelope overhead, rounded up to the Durable Object 32 MiB message limit.
 const MAX_RELAY_MESSAGE_BYTES: usize = 32 << 20;
 
-/// Headers that describe the relay hop rather than the webhook and must not reach the target.
-const HOP_BY_HOP_HEADERS: &[&str] = &[
-    "connection",
-    "content-length",
-    "host",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
-];
-
 #[derive(Debug, thiserror::Error)]
 pub enum TunnelError {
     #[error("invalid relay URL `{0}`: expected an absolute ws://, wss://, http:// or https:// URL")]
     InvalidRelayUrl(String),
     #[error("invalid endpoint ID `{0}`: use 1-64 characters from [A-Za-z0-9_-]")]
     InvalidEndpointId(String),
-    #[error("invalid forward URL `{0}`: expected an absolute http:// URL")]
+    #[error("invalid forward URL `{0}`: expected an absolute http:// or https:// URL")]
     InvalidForwardUrl(String),
+    #[error(transparent)]
+    ForwardTls(OutboundError),
     #[error("relay token contains characters that cannot be sent in an HTTP header")]
     InvalidToken,
     #[error("relay rejected the tunnel with HTTP {status}{}", handshake_hint(*status, body))]
@@ -79,6 +63,8 @@ pub struct TunnelConfig {
     pub endpoint_id: String,
     pub token: String,
     pub forward: Uri,
+    /// Extra PEM CA certificates trusted for an `https://` forward target.
+    pub forward_ca: Option<PathBuf>,
     /// Signature scheme for local verification; detected from headers when `None`.
     pub provider: Option<Provider>,
     /// Webhook signing secret; deliveries are recorded as unverified without it.
@@ -110,6 +96,7 @@ impl TunnelConfig {
             endpoint_id: endpoint_id.to_owned(),
             token,
             forward: parse_forward_url(forward)?,
+            forward_ca: None,
             provider: None,
             secret: None,
             tolerance_sec: 300,
@@ -170,18 +157,8 @@ pub fn connect_url(relay: &str, endpoint_id: &str) -> Result<String, TunnelError
 }
 
 pub fn parse_forward_url(forward: &str) -> Result<Uri, TunnelError> {
-    let uri: Uri = forward
-        .trim()
-        .parse()
-        .map_err(|_| TunnelError::InvalidForwardUrl(forward.to_owned()))?;
-    if uri.scheme_str() != Some("http") || uri.authority().is_none() {
-        return Err(TunnelError::InvalidForwardUrl(forward.to_owned()));
-    }
-    Ok(uri)
-}
-
-pub fn http_client() -> HttpClient {
-    Client::builder(TokioExecutor::new()).build_http()
+    outbound::parse_target_url(forward)
+        .map_err(|_| TunnelError::InvalidForwardUrl(forward.to_owned()))
 }
 
 enum SessionEnd {
@@ -206,8 +183,9 @@ pub async fn run_tunnel<F>(
 where
     F: Future<Output = ()>,
 {
+    let client =
+        outbound::build_client(config.forward_ca.as_deref()).map_err(TunnelError::ForwardTls)?;
     let config = Arc::new(config);
-    let client = http_client();
     let mut shutdown = std::pin::pin!(shutdown);
     let mut backoff = config.initial_backoff;
     let mut attempt: u64 = 0;
@@ -550,73 +528,19 @@ pub async fn forward_delivery(
     headers: &BTreeMap<String, String>,
     raw_body: Vec<u8>,
 ) -> ForwardOutcome {
-    let started = Instant::now();
-    let elapsed_ms = || u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
-    let failed = |status_code: u16, error: String| ForwardOutcome {
-        status_code,
-        duration_ms: elapsed_ms(),
-        error: Some(error),
-    };
-
-    let Ok(method) = Method::from_bytes(method.as_bytes()) else {
-        return failed(502, format!("invalid HTTP method `{method}`"));
-    };
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(config.forward.clone());
-    for (name, value) in headers {
-        if HOP_BY_HOP_HEADERS
-            .iter()
-            .any(|hop| name.eq_ignore_ascii_case(hop))
-        {
-            continue;
-        }
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_bytes(value.as_bytes()),
-        ) {
-            builder = builder.header(name, value);
-        }
-    }
-    let request = match builder.body(Full::new(Bytes::from(raw_body))) {
-        Ok(request) => request,
-        Err(err) => return failed(502, format!("build request: {err}")),
-    };
-
-    let exchange = async {
-        let response = client.request(request).await.map_err(|err| {
-            let mut message = err.to_string();
-            let mut source = std::error::Error::source(&err);
-            while let Some(inner) = source {
-                message = format!("{message}: {inner}");
-                source = inner.source();
-            }
-            message
-        })?;
-        let status = response.status().as_u16();
-        // Drain the body so the timing covers the full response, as the sender would see it.
-        response
-            .into_body()
-            .collect()
-            .await
-            .map_err(|err| format!("read response body: {err}"))?;
-        Ok::<u16, String>(status)
-    };
-
-    match tokio::time::timeout(config.forward_timeout, exchange).await {
-        Ok(Ok(status_code)) => ForwardOutcome {
-            status_code,
-            duration_ms: elapsed_ms(),
-            error: None,
-        },
-        Ok(Err(err)) => failed(502, format!("target unreachable: {err}")),
-        Err(_) => failed(
-            504,
-            format!(
-                "target timed out after {} ms",
-                config.forward_timeout.as_millis()
-            ),
-        ),
+    let exchange = outbound::send(
+        client,
+        &config.forward,
+        method,
+        headers,
+        raw_body,
+        config.forward_timeout,
+    )
+    .await;
+    ForwardOutcome {
+        status_code: exchange.status_code,
+        duration_ms: exchange.duration_ms,
+        error: exchange.error,
     }
 }
 
@@ -676,7 +600,8 @@ mod tests {
     #[test]
     fn validates_forward_url_and_token() {
         assert!(parse_forward_url("http://localhost:3000/webhooks").is_ok());
-        for bad in ["https://localhost:3000", "localhost:3000", "/webhooks", ""] {
+        assert!(parse_forward_url("https://localhost:3443/webhooks").is_ok());
+        for bad in ["ws://localhost:3000", "localhost:3000", "/webhooks", ""] {
             assert!(parse_forward_url(bad).is_err(), "{bad}");
         }
         for token in ["", "bad\ntoken"] {

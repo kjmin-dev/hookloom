@@ -24,7 +24,8 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-use super::{TunnelConfig, TunnelError, forward_delivery, http_client, run_tunnel};
+use super::{TunnelConfig, TunnelError, forward_delivery, run_tunnel};
+use crate::outbound::build_client;
 
 const TOKEN: &str = "relay-token-for-tests";
 const SECRET: &str = "whsec_tunnel_e2e";
@@ -415,7 +416,7 @@ async fn acks_502_for_unreachable_and_504_for_slow_targets() {
     let unused = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let dead_addr = unused.local_addr().expect("addr");
     drop(unused);
-    let client = http_client();
+    let client = build_client(None).expect("client");
     let headers = BTreeMap::new();
 
     let dead = config_for(dead_addr, dead_addr, TOKEN);

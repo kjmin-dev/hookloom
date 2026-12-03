@@ -7,7 +7,7 @@
 | Path                   | Ownership                                                                                                                                      |
 | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `crates/hookloom-core` | RFC 2104 HMAC-SHA256, constant-time comparison, provider header signers/verifiers, `ChaosPlanner`, `TunnelEnvelope`, and SQLite `CaptureStore` |
-| `crates/hookloom-cli`  | `hookloom` CLI and local HTTP wiretap server                                                                                                   |
+| `crates/hookloom-cli`  | `hookloom` CLI: local HTTP wiretap, `connect` tunnel client, `chaos run` replay executor, and capture API                                      |
 | `packages/codegen`     | `@hookloom/codegen`: multi-sample JSON schema merger, Zod code emitter, and Vitest idempotency test suite generator                            |
 | `apps/relay-worker`    | `@hookloom/relay-worker`: Cloudflare Worker + Durable Object WebSocket tunnel relay                                                            |
 | `apps/console`         | `@hookloom/console`: interactive capture, chaos, and codegen UI                                                                                |

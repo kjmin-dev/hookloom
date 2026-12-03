@@ -1,4 +1,6 @@
 mod api;
+mod chaos;
+mod outbound;
 mod tunnel;
 
 use std::collections::BTreeMap;
@@ -7,12 +9,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use hookloom_core::{
     CaptureStore, CapturedDelivery, ChaosMode, HookloomError, Provider, build_chaos_schedule,
-    sign_webhook, verify_webhook,
+    new_delivery_id, sign_webhook, verify_webhook,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -44,7 +46,11 @@ enum Command {
         #[arg(long)]
         payload: String,
     },
-    /// Generate a deterministic idempotency chaos schedule as JSON.
+    /// Plan or run seeded idempotency chaos against a webhook handler.
+    #[command(subcommand)]
+    Chaos(ChaosCommand),
+    /// Deprecated alias of `chaos plan --mode duplicate-storm`.
+    #[command(hide = true)]
     ChaosPlan {
         /// Comma-separated event IDs.
         #[arg(long, default_value = "evt_created,evt_paid,evt_fulfilled")]
@@ -72,9 +78,14 @@ enum Command {
         /// Relay base URL, e.g. `wss://hookloom-relay.<account>.workers.dev`.
         #[arg(long, env = "HOOKLOOM_RELAY_URL")]
         relay: String,
-        /// Local URL that receives every delivery, e.g. `http://localhost:3000/webhooks/stripe`.
+        /// Local URL that receives every delivery, e.g. `http://localhost:3000/webhooks/stripe`
+        /// (`https://` works too).
         #[arg(long)]
         forward: String,
+        /// PEM file with extra CA certificates to trust for an `https://` forward target, such as
+        /// a self-signed or mkcert development certificate.
+        #[arg(long)]
+        forward_ca: Option<PathBuf>,
         /// Endpoint ID; webhook senders post to `<relay>/ingest/<endpoint>`.
         #[arg(long, env = "HOOKLOOM_ENDPOINT", default_value = "default")]
         endpoint: String,
@@ -102,11 +113,112 @@ enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ChaosCommand {
+    /// Print a deterministic chaos schedule as JSON without sending anything.
+    Plan {
+        /// Comma-separated event IDs.
+        #[arg(long, default_value = "evt_created,evt_paid,evt_fulfilled")]
+        events: String,
+        #[command(flatten)]
+        plan: ChaosPlanArgs,
+    },
+    /// Replay captured raw bytes at a target on a chaos schedule and diff the responses.
+    ///
+    /// Exits 0 when every replay behaved idempotently, 3 when the target produced findings
+    /// (5xx, diverging statuses or bodies across copies, accepted expired signatures, transport
+    /// failures, or every copy rejected with 4xx), and 1 when the run itself failed.
+    Run {
+        /// SQLite capture vault recorded by `listen` or `connect`.
+        #[arg(long, default_value = "hookloom.db")]
+        db: PathBuf,
+        /// Handler URL, e.g. `http://localhost:3000/webhooks/stripe`.
+        #[arg(long)]
+        target: String,
+        #[command(flatten)]
+        plan: ChaosPlanArgs,
+        /// Capture to replay (repeatable). Defaults to the most recent `--count` captures.
+        #[arg(long = "delivery", value_name = "DELIVERY_ID")]
+        deliveries: Vec<String>,
+        /// Number of most recent captures to replay when no `--delivery` is given.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=500))]
+        count: u32,
+        /// Dev signing secret: re-sign each replay over its exact bytes with a fresh timestamp.
+        /// Without it the captured signature headers are sent unchanged.
+        #[arg(long, env = "HOOKLOOM_WEBHOOK_SECRET", hide_env_values = true)]
+        secret: Option<String>,
+        /// PEM file with extra CA certificates to trust for an `https://` target.
+        #[arg(long)]
+        ca: Option<PathBuf>,
+        /// Per-request timeout in seconds.
+        #[arg(long, default_value_t = 10)]
+        timeout_sec: u64,
+        /// Compare only status codes across copies, not response bodies.
+        #[arg(long)]
+        status_only: bool,
+        /// Print the full report as JSON on stdout (the summary goes to stderr).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ChaosModeArg {
+    /// Fire `--copies` identical copies of each event at once.
+    DuplicateStorm,
+    /// Deliver the events once each in a seeded shuffled order, 15 ms apart.
+    OutOfOrder,
+    /// Re-sign each event with a timestamp `--rewind-sec` in the past.
+    ExpiredTimestamp,
+    /// Deliver each event once after a seeded delay of up to `--max-delay-ms`.
+    LatencyJitter,
+}
+
+#[derive(Debug, Args)]
+struct ChaosPlanArgs {
+    #[arg(long, value_enum, default_value_t = ChaosModeArg::DuplicateStorm)]
+    mode: ChaosModeArg,
+    /// Copies per event in `duplicate-storm` mode.
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=256))]
+    copies: u32,
+    /// Seconds to rewind the signature timestamp in `expired-timestamp` mode.
+    #[arg(long, default_value_t = 900)]
+    rewind_sec: u64,
+    /// Largest delay in `latency-jitter` mode.
+    #[arg(long, default_value_t = 250)]
+    max_delay_ms: u32,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+}
+
+impl ChaosPlanArgs {
+    fn mode(&self) -> ChaosMode {
+        match self.mode {
+            ChaosModeArg::DuplicateStorm => ChaosMode::DuplicateStorm {
+                copies: self.copies,
+            },
+            ChaosModeArg::OutOfOrder => ChaosMode::OutOfOrderBurst,
+            ChaosModeArg::ExpiredTimestamp => ChaosMode::ExpiredTimestampReplay {
+                rewind_sec: self.rewind_sec,
+            },
+            ChaosModeArg::LatencyJitter => ChaosMode::LatencyJitter {
+                max_delay_ms: self.max_delay_ms,
+            },
+        }
+    }
+}
+
+fn parse_provider(raw: &str) -> Result<Provider, String> {
+    Provider::parse(raw).ok_or_else(|| {
+        format!("unknown provider `{raw}` (expected stripe, paddle, github, standard_webhooks)")
+    })
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("hookloom: error: {err}");
             ExitCode::FAILURE
@@ -114,14 +226,14 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     match cli.command {
         Command::Sign {
             provider,
             secret,
             payload,
         } => {
-            let p = Provider::parse(&provider).unwrap_or(Provider::Stripe);
+            let p = parse_provider(&provider)?;
             let now_sec = unix_now_sec();
             let headers = sign_webhook(p, &secret, payload.as_bytes(), now_sec, "msg_cli_01")?;
             println!("{}", serde_json::to_string_pretty(&headers)?);
@@ -140,6 +252,78 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
             println!("{}", serde_json::to_string_pretty(&storm)?);
         }
+        Command::Chaos(ChaosCommand::Plan { events, plan }) => {
+            let ids: Vec<String> = events
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let schedule = build_chaos_schedule(&ids, plan.mode(), unix_now_sec(), plan.seed);
+            println!("{}", serde_json::to_string_pretty(&schedule)?);
+        }
+        Command::Chaos(ChaosCommand::Run {
+            db,
+            target,
+            plan,
+            deliveries,
+            count,
+            secret,
+            ca,
+            timeout_sec,
+            status_only,
+            json,
+        }) => {
+            let config = chaos::ChaosRunConfig {
+                target: outbound::parse_target_url(&target)?,
+                mode: plan.mode(),
+                seed: plan.seed,
+                secret: secret.filter(|s| !s.is_empty()),
+                timeout: Duration::from_secs(timeout_sec.max(1)),
+                compare_bodies: !status_only,
+            };
+            if !db.exists() {
+                return Err(format!("capture vault {} does not exist", db.display()).into());
+            }
+            let store = CaptureStore::open(&db)?;
+            let sources = if deliveries.is_empty() {
+                let mut recent = store.list_recent(count)?;
+                recent.reverse();
+                recent
+            } else {
+                deliveries
+                    .iter()
+                    .map(|id| {
+                        store
+                            .get(id)?
+                            .ok_or_else(|| format!("no capture `{id}` in {}", db.display()).into())
+                    })
+                    .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?
+            };
+            drop(store);
+            if sources.len() < 2 && plan.mode == ChaosModeArg::OutOfOrder {
+                eprintln!(
+                    "hookloom: out-of-order with one capture cannot reorder anything; pass --count or several --delivery"
+                );
+            }
+            if config.secret.is_none() {
+                eprintln!(
+                    "hookloom: no --secret; replaying captured signature headers unchanged (a verifying target rejects them once they leave its replay window)"
+                );
+            }
+
+            let client = outbound::build_client(ca.as_deref())?;
+            let report = chaos::run_chaos(&client, &config, &sources, unix_now_sec()).await?;
+            let summary = chaos::render_report(&report);
+            if json {
+                eprint!("{summary}");
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{summary}");
+            }
+            if !report.passed() {
+                return Ok(ExitCode::from(chaos::EXIT_FINDINGS));
+            }
+        }
         Command::Seed { db } => {
             let mut store = CaptureStore::open(&db)?;
             seed_captures(&mut store)?;
@@ -151,7 +335,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             provider,
             secret,
         } => {
-            let p = Provider::parse(&provider).unwrap_or(Provider::Stripe);
+            let p = parse_provider(&provider)?;
             let store = Arc::new(Mutex::new(CaptureStore::open(&db)?));
             let secret = Arc::new(secret);
             let listener = TcpListener::bind(listen).await?;
@@ -180,6 +364,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Connect {
             relay,
             forward,
+            forward_ca,
             endpoint,
             token,
             provider,
@@ -189,15 +374,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             no_api,
             forward_timeout_sec,
         } => {
-            let provider = match provider.as_deref() {
-                None => None,
-                Some(raw) => Some(Provider::parse(raw).ok_or_else(|| {
-                    format!(
-                        "unknown provider `{raw}` (expected stripe, paddle, github, standard_webhooks)"
-                    )
-                })?),
-            };
+            let provider = provider.as_deref().map(parse_provider).transpose()?;
             let mut config = tunnel::TunnelConfig::new(&relay, &endpoint, token, &forward)?;
+            config.forward_ca = forward_ca;
             config.provider = provider;
             config.secret = secret.filter(|s| !s.is_empty());
             config.forward_timeout = Duration::from_secs(forward_timeout_sec.max(1));
@@ -223,7 +402,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("hookloom: tunnel closed");
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Serves the console capture API in the background; a busy port only disables the API.
@@ -284,6 +463,8 @@ async fn handle_wiretap(
         return Ok(json_reply(status, &body));
     }
 
+    let started = Instant::now();
+    let now_ms = unix_now_ms();
     let mut headers = BTreeMap::new();
     for (k, v) in req.headers() {
         if let Ok(val) = v.to_str() {
@@ -301,28 +482,33 @@ async fn handle_wiretap(
         }
     };
 
-    let now_sec = unix_now_sec();
-    let verified = verify_webhook(provider, secret, &headers, &raw_body, now_sec, 300).is_ok();
-    let delivery_id = format!("del_{now_sec}_{}", raw_body.len());
-
-    if let Ok(mut guard) = store.lock() {
-        let _ = guard.record(&CapturedDelivery {
-            delivery_id: delivery_id.clone(),
-            provider,
-            verified,
-            received_at_ms: now_sec * 1_000,
-            target_status: Some(if verified { 200 } else { 401 }),
-            target_duration_ms: Some(1),
-            headers,
-            raw_body,
-        });
-    }
-
+    let verified =
+        verify_webhook(provider, secret, &headers, &raw_body, now_ms / 1_000, 300).is_ok();
+    let delivery_id = new_delivery_id(now_ms);
     let status = if verified {
         StatusCode::OK
     } else {
         StatusCode::UNAUTHORIZED
     };
+
+    let record = CapturedDelivery {
+        delivery_id: delivery_id.clone(),
+        provider,
+        verified,
+        received_at_ms: now_ms,
+        target_status: Some(status.as_u16()),
+        target_duration_ms: Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)),
+        headers,
+        raw_body,
+    };
+    let recorded = store
+        .lock()
+        .map_err(|_| "capture store lock poisoned".to_owned())
+        .and_then(|mut guard| guard.record(&record).map_err(|err| err.to_string()));
+    if let Err(err) = recorded {
+        eprintln!("hookloom: failed to record capture {delivery_id}: {err}");
+    }
+
     Ok(json_reply(
         status,
         &json!({ "deliveryId": delivery_id, "verified": verified }),
@@ -352,9 +538,13 @@ fn seed_captures(store: &mut CaptureStore) -> Result<(), HookloomError> {
 }
 
 fn unix_now_sec() -> i64 {
+    unix_now_ms() / 1_000
+}
+
+fn unix_now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 fn json_reply(status: StatusCode, payload: &serde_json::Value) -> Response<Full<Bytes>> {

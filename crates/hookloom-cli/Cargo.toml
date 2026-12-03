@@ -17,13 +17,19 @@ hookloom-core.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
+hyper-rustls.workspace = true
 hyper-util.workspace = true
 rustls.workspace = true
+rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
+rusqlite.workspace = true
 tempfile.workspace = true
+tokio-rustls.workspace = true

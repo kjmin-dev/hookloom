@@ -1,0 +1,695 @@
+//! `hookloom chaos run`: executes a seeded [`build_chaos_schedule`] plan against a live target with
+//! captured raw bytes, releases each concurrent group through a barrier, and diffs the responses.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hookloom_core::{
+    CapturedDelivery, ChaosMode, HookloomError, Provider, ScheduledDelivery, build_chaos_schedule,
+    hex_encode, sign_webhook,
+};
+use http::Uri;
+use serde::Serialize;
+use sha2::{Digest as _, Sha256};
+use tokio::sync::Barrier;
+use tokio::time::Instant;
+
+use crate::outbound::{self, HttpClient};
+
+/// Exit code of `hookloom chaos run` when the target misbehaved (distinct from 1 = run error and
+/// 2 = usage error), so CI can tell "the handler is not idempotent" from "the tool failed".
+pub const EXIT_FINDINGS: u8 = 3;
+
+/// Lead time before the first release so every task is parked on its barrier when the clock starts.
+const RELEASE_LEAD: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone)]
+pub struct ChaosRunConfig {
+    pub target: Uri,
+    pub mode: ChaosMode,
+    pub seed: u64,
+    /// Dev signing secret. When set, every replay is re-signed over its exact raw bytes with a
+    /// fresh (or, for `expired-timestamp`, rewound) timestamp; otherwise captured headers are sent
+    /// verbatim.
+    pub secret: Option<String>,
+    pub timeout: Duration,
+    /// Also require identical response bodies across copies of one event.
+    pub compare_bodies: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ChaosError {
+    #[error(
+        "no captures to replay: record some with `hookloom listen` or `hookloom connect` first"
+    )]
+    NoSources,
+    #[error("duplicate source delivery `{0}`; list each capture once")]
+    DuplicateSource(String),
+    #[error("expired-timestamp mode re-signs with a rewound timestamp and needs --secret")]
+    SecretRequired,
+    #[error("re-signing `{delivery_id}` failed: {source}")]
+    Sign {
+        delivery_id: String,
+        source: HookloomError,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingKind {
+    /// A replay produced a 5xx: the handler crashes on redelivery, concurrency, or ordering.
+    ServerError,
+    /// Copies of one event got different status codes.
+    StatusDivergence,
+    /// Copies of one event got different response bodies: the handler did new work per copy.
+    BodyDivergence,
+    /// A delivery signed outside the replay window was accepted.
+    AcceptedExpiredSignature,
+    /// The target could not be reached or timed out.
+    TransportError,
+    /// Every copy was rejected with 4xx, so the handler logic never ran: usually a wrong or
+    /// missing `--secret`. Reported so a misconfigured run cannot pass.
+    AllRejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Finding {
+    pub kind: FindingKind,
+    pub source_delivery_id: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeliveryResult {
+    pub delivery_index: u32,
+    pub source_delivery_id: String,
+    pub concurrent_group: u32,
+    pub offset_ms: u32,
+    /// When the request was handed to the HTTP client, relative to the run's release instant.
+    pub dispatched_at_us: u64,
+    pub status_code: u16,
+    pub duration_us: u64,
+    pub response_sha256: String,
+    pub response_preview: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TimingSummary {
+    /// Largest spread between the first and last dispatch inside one concurrent group.
+    pub max_group_dispatch_skew_us: u64,
+    /// Largest delay between a delivery's scheduled offset and its dispatch.
+    pub max_dispatch_lateness_us: u64,
+    pub largest_group: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChaosReport {
+    pub mode: ChaosMode,
+    pub target: String,
+    pub seed: u64,
+    pub resigned: bool,
+    pub sources: Vec<String>,
+    pub deliveries: Vec<DeliveryResult>,
+    pub timing: TimingSummary,
+    pub findings: Vec<Finding>,
+}
+
+impl ChaosReport {
+    pub fn passed(&self) -> bool {
+        self.findings.is_empty()
+    }
+}
+
+struct Prepared {
+    plan: ScheduledDelivery,
+    headers: BTreeMap<String, String>,
+    raw_body: Vec<u8>,
+}
+
+/// Signature headers each provider owns; they are replaced wholesale when re-signing.
+fn signature_headers(provider: Provider) -> &'static [&'static str] {
+    match provider {
+        Provider::Stripe => &["stripe-signature"],
+        Provider::Paddle => &["paddle-signature"],
+        Provider::Github => &["x-hub-signature-256", "x-hub-signature"],
+        Provider::StandardWebhooks => &["webhook-signature", "webhook-timestamp"],
+    }
+}
+
+/// Builds the headers for one replay: the captured headers, re-signed over the exact raw bytes
+/// when a secret is configured. A Standard Webhooks `webhook-id` is kept so duplicates stay
+/// recognizable to the target's dedupe logic.
+fn replay_headers(
+    source: &CapturedDelivery,
+    secret: Option<&str>,
+    timestamp_sec: i64,
+) -> Result<BTreeMap<String, String>, ChaosError> {
+    let mut headers: BTreeMap<String, String> = source
+        .headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .collect();
+    let Some(secret) = secret else {
+        return Ok(headers);
+    };
+    for name in signature_headers(source.provider) {
+        headers.remove(*name);
+    }
+    let msg_id = headers
+        .get("webhook-id")
+        .cloned()
+        .unwrap_or_else(|| source.delivery_id.clone());
+    let signed = sign_webhook(
+        source.provider,
+        secret,
+        &source.raw_body,
+        timestamp_sec,
+        &msg_id,
+    )
+    .map_err(|source_err| ChaosError::Sign {
+        delivery_id: source.delivery_id.clone(),
+        source: source_err,
+    })?;
+    headers.extend(signed);
+    Ok(headers)
+}
+
+fn prepare(
+    sources: &[CapturedDelivery],
+    config: &ChaosRunConfig,
+    now_sec: i64,
+) -> Result<Vec<Prepared>, ChaosError> {
+    if sources.is_empty() {
+        return Err(ChaosError::NoSources);
+    }
+    let mut seen = BTreeSet::new();
+    for source in sources {
+        if !seen.insert(source.delivery_id.as_str()) {
+            return Err(ChaosError::DuplicateSource(source.delivery_id.clone()));
+        }
+    }
+    if matches!(config.mode, ChaosMode::ExpiredTimestampReplay { .. }) && config.secret.is_none() {
+        return Err(ChaosError::SecretRequired);
+    }
+
+    let by_id: BTreeMap<&str, &CapturedDelivery> = sources
+        .iter()
+        .map(|s| (s.delivery_id.as_str(), s))
+        .collect();
+    let ids: Vec<String> = sources.iter().map(|s| s.delivery_id.clone()).collect();
+    build_chaos_schedule(&ids, config.mode, now_sec, config.seed)
+        .into_iter()
+        .map(|plan| {
+            let source = by_id[plan.source_event_id.as_str()];
+            let timestamp = plan.timestamp_override_sec.unwrap_or(now_sec);
+            Ok(Prepared {
+                headers: replay_headers(source, config.secret.as_deref(), timestamp)?,
+                raw_body: source.raw_body.clone(),
+                plan,
+            })
+        })
+        .collect()
+}
+
+fn preview(body: &[u8]) -> String {
+    const MAX: usize = 160;
+    let text = String::from_utf8_lossy(&body[..body.len().min(MAX)]).into_owned();
+    if body.len() > MAX {
+        format!("{text}…")
+    } else {
+        text
+    }
+}
+
+/// Runs the plan. Every delivery in one `concurrent_group` waits on a shared barrier at
+/// `release + offset_ms` and is dispatched the moment the last member arrives.
+pub async fn run_chaos(
+    client: &HttpClient,
+    config: &ChaosRunConfig,
+    sources: &[CapturedDelivery],
+    now_sec: i64,
+) -> Result<ChaosReport, ChaosError> {
+    let prepared = prepare(sources, config, now_sec)?;
+
+    let mut group_sizes: BTreeMap<u32, usize> = BTreeMap::new();
+    for item in &prepared {
+        *group_sizes.entry(item.plan.concurrent_group).or_default() += 1;
+    }
+    let barriers: BTreeMap<u32, Arc<Barrier>> = group_sizes
+        .iter()
+        .map(|(group, size)| (*group, Arc::new(Barrier::new(*size))))
+        .collect();
+
+    let release = Instant::now() + RELEASE_LEAD;
+    let mut tasks = Vec::with_capacity(prepared.len());
+    for item in prepared {
+        let client = client.clone();
+        let target = config.target.clone();
+        let timeout = config.timeout;
+        let barrier = Arc::clone(&barriers[&item.plan.concurrent_group]);
+        tasks.push(tokio::spawn(async move {
+            let scheduled = release + Duration::from_millis(u64::from(item.plan.offset_ms));
+            tokio::time::sleep_until(scheduled).await;
+            barrier.wait().await;
+            let dispatched = Instant::now();
+            let exchange = outbound::send(
+                &client,
+                &target,
+                "POST",
+                &item.headers,
+                item.raw_body,
+                timeout,
+            )
+            .await;
+            (item.plan, dispatched, scheduled, exchange)
+        }));
+    }
+
+    let mut deliveries = Vec::with_capacity(tasks.len());
+    let mut lateness_us = 0u64;
+    let mut group_dispatch: BTreeMap<u32, (Instant, Instant)> = BTreeMap::new();
+    for task in tasks {
+        let Ok((plan, dispatched, scheduled, exchange)) = task.await else {
+            continue;
+        };
+        lateness_us = lateness_us.max(micros(dispatched.saturating_duration_since(scheduled)));
+        group_dispatch
+            .entry(plan.concurrent_group)
+            .and_modify(|(first, last)| {
+                *first = (*first).min(dispatched);
+                *last = (*last).max(dispatched);
+            })
+            .or_insert((dispatched, dispatched));
+        deliveries.push(DeliveryResult {
+            delivery_index: plan.delivery_index,
+            source_delivery_id: plan.source_event_id,
+            concurrent_group: plan.concurrent_group,
+            offset_ms: plan.offset_ms,
+            dispatched_at_us: micros(dispatched.saturating_duration_since(release)),
+            status_code: exchange.status_code,
+            duration_us: exchange.duration_us,
+            response_sha256: hex_encode(&Sha256::digest(&exchange.body)),
+            response_preview: preview(&exchange.body),
+            error: exchange.error,
+        });
+    }
+    deliveries.sort_by_key(|d| d.delivery_index);
+
+    let timing = TimingSummary {
+        max_group_dispatch_skew_us: group_dispatch
+            .values()
+            .map(|(first, last)| micros(last.saturating_duration_since(*first)))
+            .max()
+            .unwrap_or(0),
+        max_dispatch_lateness_us: lateness_us,
+        largest_group: group_sizes.values().copied().max().unwrap_or(0),
+    };
+    let findings = diff_responses(config, &deliveries);
+    Ok(ChaosReport {
+        mode: config.mode,
+        target: config.target.to_string(),
+        seed: config.seed,
+        resigned: config.secret.is_some(),
+        sources: sources.iter().map(|s| s.delivery_id.clone()).collect(),
+        deliveries,
+        timing,
+        findings,
+    })
+}
+
+fn micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
+fn status_histogram(items: &[&DeliveryResult]) -> String {
+    let mut counts: BTreeMap<u16, usize> = BTreeMap::new();
+    for item in items {
+        *counts.entry(item.status_code).or_default() += 1;
+    }
+    counts
+        .iter()
+        .map(|(status, n)| format!("{n}×{status}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Compares the responses of every delivery that replayed one source capture.
+pub fn diff_responses(config: &ChaosRunConfig, deliveries: &[DeliveryResult]) -> Vec<Finding> {
+    let mut by_source: BTreeMap<&str, Vec<&DeliveryResult>> = BTreeMap::new();
+    for delivery in deliveries {
+        by_source
+            .entry(delivery.source_delivery_id.as_str())
+            .or_default()
+            .push(delivery);
+    }
+
+    let mut findings = Vec::new();
+    for (source, items) in by_source {
+        let mut push = |kind: FindingKind, detail: String| {
+            findings.push(Finding {
+                kind,
+                source_delivery_id: source.to_owned(),
+                detail,
+            });
+        };
+        let (failed, answered): (Vec<&DeliveryResult>, Vec<&DeliveryResult>) =
+            items.iter().partition(|d| d.error.is_some());
+        if let Some(first) = failed.first() {
+            push(
+                FindingKind::TransportError,
+                format!(
+                    "{} of {} deliveries got no response: {}",
+                    failed.len(),
+                    items.len(),
+                    first.error.as_deref().unwrap_or_default()
+                ),
+            );
+        }
+
+        let server_errors: Vec<&&DeliveryResult> =
+            answered.iter().filter(|d| d.status_code >= 500).collect();
+        if let Some(first) = server_errors.first() {
+            push(
+                FindingKind::ServerError,
+                format!(
+                    "{} of {} deliveries returned 5xx ({}); first body: {}",
+                    server_errors.len(),
+                    items.len(),
+                    status_histogram(&answered),
+                    first.response_preview
+                ),
+            );
+        }
+
+        let expired_mode = matches!(config.mode, ChaosMode::ExpiredTimestampReplay { .. });
+        if !expired_mode
+            && !answered.is_empty()
+            && answered.iter().all(|d| (400..500).contains(&d.status_code))
+        {
+            push(
+                FindingKind::AllRejected,
+                format!(
+                    "every delivery was rejected ({}), so the handler logic never ran; check --secret matches the target's signing secret. First body: {}",
+                    status_histogram(&answered),
+                    answered[0].response_preview
+                ),
+            );
+        }
+
+        if expired_mode {
+            let accepted = answered
+                .iter()
+                .filter(|d| (200..300).contains(&d.status_code))
+                .count();
+            if accepted > 0 {
+                push(
+                    FindingKind::AcceptedExpiredSignature,
+                    format!(
+                        "{accepted} delivery signed outside the replay window was accepted ({})",
+                        status_histogram(&answered)
+                    ),
+                );
+            }
+        }
+
+        if answered.len() > 1 {
+            let statuses: BTreeSet<u16> = answered.iter().map(|d| d.status_code).collect();
+            if statuses.len() > 1 {
+                push(
+                    FindingKind::StatusDivergence,
+                    format!(
+                        "{} copies of one event got different statuses: {}",
+                        answered.len(),
+                        status_histogram(&answered)
+                    ),
+                );
+            }
+            let bodies: BTreeSet<&str> = answered
+                .iter()
+                .map(|d| d.response_sha256.as_str())
+                .collect();
+            if config.compare_bodies && bodies.len() > 1 {
+                let mut samples = String::new();
+                for body in answered
+                    .iter()
+                    .map(|d| d.response_preview.as_str())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .take(3)
+                {
+                    let _ = write!(samples, "\n      {body}");
+                }
+                push(
+                    FindingKind::BodyDivergence,
+                    format!(
+                        "{} copies of one event produced {} distinct response bodies (new side effects per copy?):{samples}",
+                        answered.len(),
+                        bodies.len()
+                    ),
+                );
+            }
+        }
+    }
+    findings.sort_by(|a, b| (a.kind, &a.source_delivery_id).cmp(&(b.kind, &b.source_delivery_id)));
+    findings
+}
+
+/// Human-readable report for the terminal.
+pub fn render_report(report: &ChaosReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "hookloom chaos run: {} deliveries of {} capture(s) -> {} (seed {}, {})",
+        report.deliveries.len(),
+        report.sources.len(),
+        report.target,
+        report.seed,
+        if report.resigned {
+            "re-signed with --secret"
+        } else {
+            "captured signatures"
+        }
+    );
+    for source in &report.sources {
+        let items: Vec<&DeliveryResult> = report
+            .deliveries
+            .iter()
+            .filter(|d| &d.source_delivery_id == source)
+            .collect();
+        let slowest = items.iter().map(|d| d.duration_us).max().unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "  {source}: {} (slowest {:.1} ms)",
+            status_histogram(&items),
+            slowest as f64 / 1_000.0
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  dispatch: max group skew {} us across {} concurrent request(s), max lateness {} us",
+        report.timing.max_group_dispatch_skew_us,
+        report.timing.largest_group,
+        report.timing.max_dispatch_lateness_us
+    );
+    if report.findings.is_empty() {
+        let _ = writeln!(out, "PASS: no idempotency findings");
+    } else {
+        let _ = writeln!(out, "FAIL: {} finding(s)", report.findings.len());
+        for finding in &report.findings {
+            let kind = serde_json::to_value(finding.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "  [{kind}] {}: {}",
+                finding.source_delivery_id, finding.detail
+            );
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use hookloom_core::verify_webhook;
+
+    use super::*;
+
+    fn capture(id: &str, provider: Provider, headers: &[(&str, &str)]) -> CapturedDelivery {
+        CapturedDelivery {
+            delivery_id: id.to_owned(),
+            provider,
+            verified: true,
+            received_at_ms: 1_000,
+            target_status: Some(200),
+            target_duration_ms: Some(1),
+            headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            raw_body: b"{\"id\":\"evt_1\",  \"type\" : \"x\"}".to_vec(),
+        }
+    }
+
+    fn config(mode: ChaosMode, secret: Option<&str>) -> ChaosRunConfig {
+        ChaosRunConfig {
+            target: "http://127.0.0.1:1/hooks".parse().expect("uri"),
+            mode,
+            seed: 7,
+            secret: secret.map(str::to_owned),
+            timeout: Duration::from_secs(1),
+            compare_bodies: true,
+        }
+    }
+
+    fn result(source: &str, status: u16, body: &str) -> DeliveryResult {
+        DeliveryResult {
+            delivery_index: 0,
+            source_delivery_id: source.to_owned(),
+            concurrent_group: 0,
+            offset_ms: 0,
+            dispatched_at_us: 0,
+            status_code: status,
+            duration_us: 1,
+            response_sha256: hex_encode(&Sha256::digest(body.as_bytes())),
+            response_preview: body.to_owned(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn resigns_exact_bytes_with_fresh_or_rewound_timestamps() {
+        let source = capture(
+            "del_1",
+            Provider::Stripe,
+            &[
+                ("Stripe-Signature", "t=1,v1=00"),
+                ("Content-Type", "application/json"),
+            ],
+        );
+        let now = 1_764_590_000;
+        let headers = replay_headers(&source, Some("whsec_dev"), now).expect("sign");
+        assert_eq!(headers["content-type"], "application/json");
+        assert!(!headers.contains_key("Stripe-Signature"));
+        verify_webhook(
+            Provider::Stripe,
+            "whsec_dev",
+            &headers,
+            &source.raw_body,
+            now,
+            300,
+        )
+        .expect("fresh signature verifies over the captured bytes");
+
+        // Without a secret the captured headers go out untouched.
+        let verbatim = replay_headers(&source, None, now).expect("verbatim");
+        assert_eq!(verbatim["stripe-signature"], "t=1,v1=00");
+
+        let mut sw = capture(
+            "del_sw",
+            Provider::StandardWebhooks,
+            &[("webhook-id", "msg_keep"), ("webhook-timestamp", "1")],
+        );
+        sw.raw_body = b"{}".to_vec();
+        let secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+        let headers = replay_headers(&sw, Some(secret), now - 900).expect("sign");
+        assert_eq!(headers["webhook-id"], "msg_keep");
+        assert_eq!(headers["webhook-timestamp"], (now - 900).to_string());
+    }
+
+    #[test]
+    fn plans_every_copy_and_rejects_bad_inputs() {
+        let sources = [
+            capture("del_a", Provider::Github, &[]),
+            capture("del_b", Provider::Github, &[]),
+        ];
+        let storm = config(ChaosMode::DuplicateStorm { copies: 4 }, Some("s"));
+        let prepared = prepare(&sources, &storm, 1_000).expect("prepare");
+        assert_eq!(prepared.len(), 8);
+        assert!(prepared.iter().all(|p| p.raw_body == sources[0].raw_body));
+
+        assert!(matches!(
+            prepare(&[], &storm, 1_000),
+            Err(ChaosError::NoSources)
+        ));
+        assert!(matches!(
+            prepare(&[sources[0].clone(), sources[0].clone()], &storm, 1_000),
+            Err(ChaosError::DuplicateSource(_))
+        ));
+        let expired = config(ChaosMode::ExpiredTimestampReplay { rewind_sec: 900 }, None);
+        assert!(matches!(
+            prepare(&sources, &expired, 1_000),
+            Err(ChaosError::SecretRequired)
+        ));
+    }
+
+    #[test]
+    fn diffing_flags_server_errors_divergence_and_expired_acceptance() {
+        let storm = config(ChaosMode::DuplicateStorm { copies: 3 }, Some("s"));
+        let stable = [
+            result("del_ok", 200, r#"{"order":1}"#),
+            result("del_ok", 200, r#"{"order":1}"#),
+        ];
+        assert_eq!(diff_responses(&storm, &stable), Vec::<Finding>::new());
+
+        let racy = [
+            result("del_racy", 200, r#"{"order":1}"#),
+            result("del_racy", 500, "UNIQUE constraint failed"),
+        ];
+        let kinds: Vec<FindingKind> = diff_responses(&storm, &racy)
+            .into_iter()
+            .map(|f| f.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                FindingKind::ServerError,
+                FindingKind::StatusDivergence,
+                FindingKind::BodyDivergence
+            ]
+        );
+
+        let naive = [
+            result("del_naive", 200, r#"{"order":1}"#),
+            result("del_naive", 200, r#"{"order":2}"#),
+        ];
+        let findings = diff_responses(&storm, &naive);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].kind, FindingKind::BodyDivergence);
+        let mut status_only = storm.clone();
+        status_only.compare_bodies = false;
+        assert_eq!(diff_responses(&status_only, &naive), Vec::<Finding>::new());
+
+        let mut unreachable = result("del_down", 502, "");
+        unreachable.error = Some("target unreachable: connection refused".to_owned());
+        assert_eq!(
+            diff_responses(&storm, &[unreachable])[0].kind,
+            FindingKind::TransportError
+        );
+        let rejected = [
+            result("del_badsig", 400, "bad signature"),
+            result("del_badsig", 400, "bad signature"),
+        ];
+        assert_eq!(
+            diff_responses(&storm, &rejected)[0].kind,
+            FindingKind::AllRejected
+        );
+
+        let expired = config(
+            ChaosMode::ExpiredTimestampReplay { rewind_sec: 900 },
+            Some("s"),
+        );
+        assert_eq!(
+            diff_responses(&expired, &[result("del_old", 200, "ok")])[0].kind,
+            FindingKind::AcceptedExpiredSignature
+        );
+        assert_eq!(
+            diff_responses(&expired, &[result("del_old", 400, "expired")]),
+            Vec::<Finding>::new()
+        );
+    }
+}
