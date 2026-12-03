@@ -473,12 +473,16 @@ fn spawn_delivery(
 
         log_delivery(&method, &delivery_id, provider, verification, &outcome);
 
-        if let (Some(store), Some(provider), Some(raw_body)) = (store, provider, raw_body) {
+        // Deliveries with no recognized signature header are kept too (provider `None`), so any
+        // webhook that crossed the tunnel can be inspected and replayed.
+        if let (Some(store), Some(raw_body)) = (store, raw_body) {
             let record = CapturedDelivery {
                 delivery_id,
                 provider,
                 verified: verification == Verification::Verified,
                 received_at_ms,
+                method: method.clone(),
+                path: config.forward.path_and_query().map(ToString::to_string),
                 target_status: Some(outcome.status_code),
                 target_duration_ms: Some(outcome.duration_ms),
                 headers,

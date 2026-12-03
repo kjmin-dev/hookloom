@@ -267,26 +267,45 @@ async fn forwards_exact_bytes_acks_target_status_and_records_captures() {
         );
     }
 
+    // A delivery with no recognized signature header is forwarded and still captured.
+    let unsigned_headers = BTreeMap::from([("content-type".to_owned(), "text/plain".to_owned())]);
+    let mut unsigned = ingress("del_unsigned", &unsigned_headers, b"plain=1");
+    if let TunnelEnvelope::WebhookIngress { method, .. } = &mut unsigned {
+        "PUT".clone_into(method);
+    }
+    send(&mut ws, &unsigned).await;
+    assert!(matches!(
+        next_data_envelope(&mut ws).await,
+        TunnelEnvelope::ForwardAck { delivery_id, .. } if delivery_id == "del_unsigned"
+    ));
+
     // Captures are written right after the ack; give the task a moment.
     let mut rows = Vec::new();
     for _ in 0..100 {
         rows = store.lock().expect("store").list_recent(10).expect("list");
-        if rows.len() == 2 {
+        if rows.len() == 3 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     let by_id = |id: &str| rows.iter().find(|r| r.delivery_id == id).expect(id);
     let ok = by_id("del_ok");
     assert!(ok.verified);
-    assert_eq!(ok.provider, Provider::Stripe);
+    assert_eq!(ok.provider, Some(Provider::Stripe));
+    assert_eq!(ok.method, "POST");
+    assert_eq!(ok.path.as_deref(), Some("/webhooks/stripe"));
     assert_eq!(ok.target_status, Some(200));
     assert!(ok.target_duration_ms.is_some());
     assert_eq!(ok.raw_body, body);
     let bad = by_id("del_tampered");
     assert!(!bad.verified);
     assert_eq!(bad.target_status, Some(400));
+    let plain = by_id("del_unsigned");
+    assert_eq!(plain.provider, None);
+    assert!(!plain.verified);
+    assert_eq!(plain.method, "PUT");
+    assert_eq!(plain.raw_body, b"plain=1");
 
     stop_tx.send(()).expect("stop");
     tokio::time::timeout(STEP, tunnel)

@@ -68,9 +68,15 @@ enum Command {
         db: PathBuf,
         #[arg(long, default_value = "127.0.0.1:4242")]
         listen: SocketAddr,
-        #[arg(long, default_value = "stripe")]
-        provider: String,
-        #[arg(long, default_value = "whsec_local_dev")]
+        /// Signature scheme to verify; detected from each delivery's headers when omitted.
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(
+            long,
+            env = "HOOKLOOM_WEBHOOK_SECRET",
+            hide_env_values = true,
+            default_value = "whsec_local_dev"
+        )]
         secret: String,
     },
     /// Attach to a self-hosted relay and forward its webhooks, byte-for-byte, to a local URL.
@@ -335,13 +341,13 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             provider,
             secret,
         } => {
-            let p = parse_provider(&provider)?;
+            let p = provider.as_deref().map(parse_provider).transpose()?;
             let store = Arc::new(Mutex::new(CaptureStore::open(&db)?));
             let secret = Arc::new(secret);
             let listener = TcpListener::bind(listen).await?;
             println!(
                 "hookloom wiretap listening on http://{listen} (provider={})",
-                p.as_str()
+                p.map_or("auto-detect", Provider::as_str)
             );
 
             loop {
@@ -451,7 +457,7 @@ async fn spawn_capture_api(addr: SocketAddr, store: Arc<Mutex<CaptureStore>>) {
 
 async fn handle_wiretap(
     req: Request<Incoming>,
-    provider: Provider,
+    provider: Option<Provider>,
     secret: &str,
     store: Arc<Mutex<CaptureStore>>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
@@ -465,6 +471,8 @@ async fn handle_wiretap(
 
     let started = Instant::now();
     let now_ms = unix_now_ms();
+    let method = req.method().as_str().to_owned();
+    let path = req.uri().path_and_query().map(ToString::to_string);
     let mut headers = BTreeMap::new();
     for (k, v) in req.headers() {
         if let Ok(val) = v.to_str() {
@@ -482,8 +490,10 @@ async fn handle_wiretap(
         }
     };
 
-    let verified =
-        verify_webhook(provider, secret, &headers, &raw_body, now_ms / 1_000, 300).is_ok();
+    let provider = provider.or_else(|| Provider::detect(&headers));
+    let verified = provider.is_some_and(|p| {
+        verify_webhook(p, secret, &headers, &raw_body, now_ms / 1_000, 300).is_ok()
+    });
     let delivery_id = new_delivery_id(now_ms);
     let status = if verified {
         StatusCode::OK
@@ -496,6 +506,8 @@ async fn handle_wiretap(
         provider,
         verified,
         received_at_ms: now_ms,
+        method,
+        path,
         target_status: Some(status.as_u16()),
         target_duration_ms: Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)),
         headers,
@@ -511,7 +523,11 @@ async fn handle_wiretap(
 
     Ok(json_reply(
         status,
-        &json!({ "deliveryId": delivery_id, "verified": verified }),
+        &json!({
+            "deliveryId": delivery_id,
+            "provider": provider.map(Provider::as_str),
+            "verified": verified,
+        }),
     ))
 }
 
@@ -527,9 +543,11 @@ fn seed_captures(store: &mut CaptureStore) -> Result<(), HookloomError> {
     )?;
     store.record(&CapturedDelivery {
         delivery_id: "del_demo_01".to_owned(),
-        provider: Provider::Stripe,
+        provider: Some(Provider::Stripe),
         verified: true,
         received_at_ms: 1_764_590_000_000,
+        method: "POST".to_owned(),
+        path: Some("/webhooks/stripe".to_owned()),
         target_status: Some(200),
         target_duration_ms: Some(24),
         headers,

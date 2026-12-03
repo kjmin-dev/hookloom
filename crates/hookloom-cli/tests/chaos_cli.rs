@@ -223,9 +223,11 @@ fn seed_vault(dir: &Path, events: &[(&str, &str)]) -> PathBuf {
         store
             .record(&CapturedDelivery {
                 delivery_id: format!("del_{event_id}"),
-                provider: Provider::Stripe,
+                provider: Some(Provider::Stripe),
                 verified: true,
                 received_at_ms: CAPTURED_AT_SEC * 1_000 + i as i64,
+                method: "POST".to_owned(),
+                path: None,
                 target_status: Some(200),
                 target_duration_ms: Some(3),
                 headers,

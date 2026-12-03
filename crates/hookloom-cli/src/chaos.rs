@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hookloom_core::{
-    CapturedDelivery, ChaosMode, HookloomError, Provider, ScheduledDelivery, build_chaos_schedule,
-    hex_encode, sign_webhook,
+    CapturedDelivery, ChaosMode, HookloomError, Provider, ScheduledDelivery, SignedTimestamp,
+    build_chaos_schedule, hex_encode, prepare_replay,
 };
 use http::Uri;
 use serde::Serialize;
@@ -49,6 +49,10 @@ pub enum ChaosError {
     DuplicateSource(String),
     #[error("expired-timestamp mode re-signs with a rewound timestamp and needs --secret")]
     SecretRequired,
+    #[error(
+        "expired-timestamp mode cannot re-date `{delivery_id}`: {reason}; replays of it are caught only by delivery-ID dedupe, so test it with duplicate-storm"
+    )]
+    NoSignedTimestamp { delivery_id: String, reason: String },
     #[error("re-signing `{delivery_id}` failed: {source}")]
     Sign {
         delivery_id: String,
@@ -85,6 +89,8 @@ pub struct Finding {
 pub struct DeliveryResult {
     pub delivery_index: u32,
     pub source_delivery_id: String,
+    pub method: String,
+    pub url: String,
     pub concurrent_group: u32,
     pub offset_ms: u32,
     /// When the request was handed to the HTTP client, relative to the run's release instant.
@@ -112,6 +118,8 @@ pub struct ChaosReport {
     pub seed: u64,
     pub resigned: bool,
     pub sources: Vec<String>,
+    /// Sources replayed with their captured headers because their provider is unknown.
+    pub verbatim_sources: Vec<String>,
     pub deliveries: Vec<DeliveryResult>,
     pub timing: TimingSummary,
     pub findings: Vec<Finding>,
@@ -125,56 +133,74 @@ impl ChaosReport {
 
 struct Prepared {
     plan: ScheduledDelivery,
+    method: String,
+    target: Uri,
     headers: BTreeMap<String, String>,
-    raw_body: Vec<u8>,
+    body: Vec<u8>,
 }
 
-/// Signature headers each provider owns; they are replaced wholesale when re-signing.
-fn signature_headers(provider: Provider) -> &'static [&'static str] {
-    match provider {
-        Provider::Stripe => &["stripe-signature"],
-        Provider::Paddle => &["paddle-signature"],
-        Provider::Github => &["x-hub-signature-256", "x-hub-signature"],
-        Provider::StandardWebhooks => &["webhook-signature", "webhook-timestamp"],
+/// Where one replay goes: `--target` as given when it names a path, otherwise the target's
+/// origin plus the path and query the capture was originally delivered to.
+pub fn resolve_target(target: &Uri, recorded_path: Option<&str>) -> Uri {
+    let origin_only = target.path() == "/" && target.query().is_none();
+    let Some(path) = recorded_path.filter(|p| origin_only && p.starts_with('/')) else {
+        return target.clone();
+    };
+    let mut parts = target.clone().into_parts();
+    match path.parse() {
+        Ok(path_and_query) => {
+            parts.path_and_query = Some(path_and_query);
+            Uri::from_parts(parts).unwrap_or_else(|_| target.clone())
+        }
+        Err(_) => target.clone(),
     }
 }
 
-/// Builds the headers for one replay: the captured headers, re-signed over the exact raw bytes
-/// when a secret is configured. A Standard Webhooks `webhook-id` is kept so duplicates stay
-/// recognizable to the target's dedupe logic.
-fn replay_headers(
+/// Builds one replay: the captured headers and bytes, re-signed with a fresh (or rewound)
+/// timestamp when a secret is configured and the provider is known. A Standard Webhooks / Svix
+/// message ID is kept so duplicates stay recognizable to the target's dedupe logic; for Linear,
+/// whose timestamp is signed inside the body, only that number is rewritten.
+fn replay_request(
     source: &CapturedDelivery,
     secret: Option<&str>,
     timestamp_sec: i64,
-) -> Result<BTreeMap<String, String>, ChaosError> {
+) -> Result<(BTreeMap<String, String>, Vec<u8>), ChaosError> {
     let mut headers: BTreeMap<String, String> = source
         .headers
         .iter()
         .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
         .collect();
-    let Some(secret) = secret else {
-        return Ok(headers);
+    let (Some(secret), Some(provider)) = (secret, source.provider) else {
+        return Ok((headers, source.raw_body.clone()));
     };
-    for name in signature_headers(source.provider) {
+    let svix_like = matches!(provider, Provider::StandardWebhooks | Provider::Clerk);
+    let msg_id = ["svix-id", "webhook-id"]
+        .iter()
+        .filter(|_| svix_like)
+        .find_map(|name| headers.get(*name).cloned())
+        .unwrap_or_else(|| source.delivery_id.clone());
+    let stale: &[&str] = if svix_like {
+        &[
+            "svix-id",
+            "svix-signature",
+            "svix-timestamp",
+            "webhook-id",
+            "webhook-signature",
+            "webhook-timestamp",
+        ]
+    } else {
+        provider.signature_headers()
+    };
+    for name in stale {
         headers.remove(*name);
     }
-    let msg_id = headers
-        .get("webhook-id")
-        .cloned()
-        .unwrap_or_else(|| source.delivery_id.clone());
-    let signed = sign_webhook(
-        source.provider,
-        secret,
-        &source.raw_body,
-        timestamp_sec,
-        &msg_id,
-    )
-    .map_err(|source_err| ChaosError::Sign {
-        delivery_id: source.delivery_id.clone(),
-        source: source_err,
-    })?;
+    let (signed, body) = prepare_replay(provider, secret, &source.raw_body, timestamp_sec, &msg_id)
+        .map_err(|err| ChaosError::Sign {
+            delivery_id: source.delivery_id.clone(),
+            source: err,
+        })?;
     headers.extend(signed);
-    Ok(headers)
+    Ok((headers, body))
 }
 
 fn prepare(
@@ -191,8 +217,25 @@ fn prepare(
             return Err(ChaosError::DuplicateSource(source.delivery_id.clone()));
         }
     }
-    if matches!(config.mode, ChaosMode::ExpiredTimestampReplay { .. }) && config.secret.is_none() {
-        return Err(ChaosError::SecretRequired);
+    if matches!(config.mode, ChaosMode::ExpiredTimestampReplay { .. }) {
+        if config.secret.is_none() {
+            return Err(ChaosError::SecretRequired);
+        }
+        for source in sources {
+            let reason = match source.provider {
+                None => Some("its provider is unknown".to_owned()),
+                Some(p) if p.signed_timestamp() == SignedTimestamp::None => {
+                    Some(format!("{} signatures carry no timestamp", p.as_str()))
+                }
+                Some(_) => None,
+            };
+            if let Some(reason) = reason {
+                return Err(ChaosError::NoSignedTimestamp {
+                    delivery_id: source.delivery_id.clone(),
+                    reason,
+                });
+            }
+        }
     }
 
     let by_id: BTreeMap<&str, &CapturedDelivery> = sources
@@ -205,9 +248,12 @@ fn prepare(
         .map(|plan| {
             let source = by_id[plan.source_event_id.as_str()];
             let timestamp = plan.timestamp_override_sec.unwrap_or(now_sec);
+            let (headers, body) = replay_request(source, config.secret.as_deref(), timestamp)?;
             Ok(Prepared {
-                headers: replay_headers(source, config.secret.as_deref(), timestamp)?,
-                raw_body: source.raw_body.clone(),
+                method: source.method.clone(),
+                target: resolve_target(&config.target, source.path.as_deref()),
+                headers,
+                body,
                 plan,
             })
         })
@@ -247,7 +293,6 @@ pub async fn run_chaos(
     let mut tasks = Vec::with_capacity(prepared.len());
     for item in prepared {
         let client = client.clone();
-        let target = config.target.clone();
         let timeout = config.timeout;
         let barrier = Arc::clone(&barriers[&item.plan.concurrent_group]);
         tasks.push(tokio::spawn(async move {
@@ -255,16 +300,17 @@ pub async fn run_chaos(
             tokio::time::sleep_until(scheduled).await;
             barrier.wait().await;
             let dispatched = Instant::now();
+            let url = item.target.to_string();
             let exchange = outbound::send(
                 &client,
-                &target,
-                "POST",
+                &item.target,
+                &item.method,
                 &item.headers,
-                item.raw_body,
+                item.body,
                 timeout,
             )
             .await;
-            (item.plan, dispatched, scheduled, exchange)
+            (item.plan, item.method, url, dispatched, scheduled, exchange)
         }));
     }
 
@@ -272,7 +318,7 @@ pub async fn run_chaos(
     let mut lateness_us = 0u64;
     let mut group_dispatch: BTreeMap<u32, (Instant, Instant)> = BTreeMap::new();
     for task in tasks {
-        let Ok((plan, dispatched, scheduled, exchange)) = task.await else {
+        let Ok((plan, method, url, dispatched, scheduled, exchange)) = task.await else {
             continue;
         };
         lateness_us = lateness_us.max(micros(dispatched.saturating_duration_since(scheduled)));
@@ -286,6 +332,8 @@ pub async fn run_chaos(
         deliveries.push(DeliveryResult {
             delivery_index: plan.delivery_index,
             source_delivery_id: plan.source_event_id,
+            method,
+            url,
             concurrent_group: plan.concurrent_group,
             offset_ms: plan.offset_ms,
             dispatched_at_us: micros(dispatched.saturating_duration_since(release)),
@@ -314,6 +362,11 @@ pub async fn run_chaos(
         seed: config.seed,
         resigned: config.secret.is_some(),
         sources: sources.iter().map(|s| s.delivery_id.clone()).collect(),
+        verbatim_sources: sources
+            .iter()
+            .filter(|s| config.secret.is_some() && s.provider.is_none())
+            .map(|s| s.delivery_id.clone())
+            .collect(),
         deliveries,
         timing,
         findings,
@@ -480,11 +533,21 @@ pub fn render_report(report: &ChaosReport) -> String {
             .filter(|d| &d.source_delivery_id == source)
             .collect();
         let slowest = items.iter().map(|d| d.duration_us).max().unwrap_or(0);
+        let route = items
+            .first()
+            .map_or_default(|d| format!("{} {}", d.method, d.url));
         let _ = writeln!(
             out,
-            "  {source}: {} (slowest {:.1} ms)",
+            "  {source}: {} (slowest {:.1} ms) {route}",
             status_histogram(&items),
             slowest as f64 / 1_000.0
+        );
+    }
+    if !report.verbatim_sources.is_empty() {
+        let _ = writeln!(
+            out,
+            "  note: unknown provider, sent with captured headers: {}",
+            report.verbatim_sources.join(", ")
         );
     }
     let _ = writeln!(
@@ -522,9 +585,11 @@ mod tests {
     fn capture(id: &str, provider: Provider, headers: &[(&str, &str)]) -> CapturedDelivery {
         CapturedDelivery {
             delivery_id: id.to_owned(),
-            provider,
+            provider: Some(provider),
             verified: true,
             received_at_ms: 1_000,
+            method: "POST".to_owned(),
+            path: Some("/webhooks/in".to_owned()),
             target_status: Some(200),
             target_duration_ms: Some(1),
             headers: headers
@@ -550,6 +615,8 @@ mod tests {
         DeliveryResult {
             delivery_index: 0,
             source_delivery_id: source.to_owned(),
+            method: "POST".to_owned(),
+            url: "http://x/".to_owned(),
             concurrent_group: 0,
             offset_ms: 0,
             dispatched_at_us: 0,
@@ -572,7 +639,8 @@ mod tests {
             ],
         );
         let now = 1_764_590_000;
-        let headers = replay_headers(&source, Some("whsec_dev"), now).expect("sign");
+        let (headers, body) = replay_request(&source, Some("whsec_dev"), now).expect("sign");
+        assert_eq!(body, source.raw_body);
         assert_eq!(headers["content-type"], "application/json");
         assert!(!headers.contains_key("Stripe-Signature"));
         verify_webhook(
@@ -586,7 +654,7 @@ mod tests {
         .expect("fresh signature verifies over the captured bytes");
 
         // Without a secret the captured headers go out untouched.
-        let verbatim = replay_headers(&source, None, now).expect("verbatim");
+        let (verbatim, _) = replay_request(&source, None, now).expect("verbatim");
         assert_eq!(verbatim["stripe-signature"], "t=1,v1=00");
 
         let mut sw = capture(
@@ -596,9 +664,55 @@ mod tests {
         );
         sw.raw_body = b"{}".to_vec();
         let secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
-        let headers = replay_headers(&sw, Some(secret), now - 900).expect("sign");
+        let (headers, _) = replay_request(&sw, Some(secret), now - 900).expect("sign");
         assert_eq!(headers["webhook-id"], "msg_keep");
         assert_eq!(headers["webhook-timestamp"], (now - 900).to_string());
+    }
+
+    #[test]
+    fn replays_go_to_the_recorded_route_unless_the_target_names_one() {
+        let origin: Uri = "http://127.0.0.1:3000".parse().expect("uri");
+        assert_eq!(
+            resolve_target(&origin, Some("/webhooks/stripe?tenant=a")).to_string(),
+            "http://127.0.0.1:3000/webhooks/stripe?tenant=a"
+        );
+        assert_eq!(
+            resolve_target(&origin, None).to_string(),
+            "http://127.0.0.1:3000/"
+        );
+        let explicit: Uri = "http://127.0.0.1:3000/other".parse().expect("uri");
+        assert_eq!(
+            resolve_target(&explicit, Some("/webhooks/stripe")).to_string(),
+            "http://127.0.0.1:3000/other"
+        );
+
+        let mut put = capture("del_put", Provider::Github, &[]);
+        put.method = "PUT".to_owned();
+        let storm = config(ChaosMode::DuplicateStorm { copies: 1 }, Some("s"));
+        let mut at_origin = storm.clone();
+        at_origin.target = origin;
+        let prepared = prepare(&[put], &at_origin, 1_000).expect("prepare");
+        assert_eq!(prepared[0].method, "PUT");
+        assert_eq!(prepared[0].target.path(), "/webhooks/in");
+    }
+
+    #[test]
+    fn redates_linear_bodies_and_keeps_unknown_providers_verbatim() {
+        let mut linear = capture("del_lin", Provider::Linear, &[("linear-signature", "00")]);
+        linear.raw_body = br#"{"type":"Issue","webhookTimestamp":1700000000000}"#.to_vec();
+        let (headers, body) = replay_request(&linear, Some("lin"), 1_764_590_000).expect("sign");
+        assert_eq!(
+            body,
+            br#"{"type":"Issue","webhookTimestamp":1764590000000}"#
+        );
+        verify_webhook(Provider::Linear, "lin", &headers, &body, 1_764_590_001, 60)
+            .expect("re-dated replay verifies");
+
+        let mut unknown = capture("del_custom", Provider::Github, &[("x-custom-sig", "abc")]);
+        unknown.provider = None;
+        let (headers, body) = replay_request(&unknown, Some("s"), 1).expect("verbatim");
+        assert_eq!(headers["x-custom-sig"], "abc");
+        assert_eq!(body, unknown.raw_body);
     }
 
     #[test]
@@ -610,7 +724,7 @@ mod tests {
         let storm = config(ChaosMode::DuplicateStorm { copies: 4 }, Some("s"));
         let prepared = prepare(&sources, &storm, 1_000).expect("prepare");
         assert_eq!(prepared.len(), 8);
-        assert!(prepared.iter().all(|p| p.raw_body == sources[0].raw_body));
+        assert!(prepared.iter().all(|p| p.body == sources[0].raw_body));
 
         assert!(matches!(
             prepare(&[], &storm, 1_000),
@@ -625,6 +739,19 @@ mod tests {
             prepare(&sources, &expired, 1_000),
             Err(ChaosError::SecretRequired)
         ));
+        // GitHub signs no timestamp: an "expired" replay is indistinguishable from a fresh one.
+        let expired = config(
+            ChaosMode::ExpiredTimestampReplay { rewind_sec: 900 },
+            Some("s"),
+        );
+        let err = prepare(&sources, &expired, 1_000).err().expect("rejected");
+        assert!(
+            err.to_string()
+                .contains("github signatures carry no timestamp"),
+            "{err}"
+        );
+        let stripe = [capture("del_s", Provider::Stripe, &[])];
+        assert!(prepare(&stripe, &expired, 1_000).is_ok());
     }
 
     #[test]

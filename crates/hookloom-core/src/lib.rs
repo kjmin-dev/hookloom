@@ -30,55 +30,120 @@ pub enum HookloomError {
     },
     #[error("HMAC digest mismatch")]
     SignatureMismatch,
+    #[error("malformed payload: {0}")]
+    MalformedBody(&'static str),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     Stripe,
     Paddle,
     Github,
     StandardWebhooks,
+    /// Clerk delivers through Svix: Standard Webhooks signing with `svix-*` headers.
+    Clerk,
+    Linear,
+    Shopify,
+    #[serde(rename = "elevenlabs")]
+    ElevenLabs,
+}
+
+/// Where a provider's signed timestamp lives, which decides how a replay can be re-dated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedTimestamp {
+    /// In a signature header (Stripe, Paddle, Standard Webhooks, Clerk, ElevenLabs).
+    Header,
+    /// In the signed body (Linear `webhookTimestamp`, milliseconds).
+    Body,
+    /// Not signed at all (GitHub, Shopify): replays are only caught by delivery-ID dedupe.
+    None,
 }
 
 impl Provider {
+    pub const ALL: [Self; 8] = [
+        Self::Stripe,
+        Self::Paddle,
+        Self::Github,
+        Self::StandardWebhooks,
+        Self::Clerk,
+        Self::Linear,
+        Self::Shopify,
+        Self::ElevenLabs,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Stripe => "stripe",
             Self::Paddle => "paddle",
             Self::Github => "github",
             Self::StandardWebhooks => "standard_webhooks",
+            Self::Clerk => "clerk",
+            Self::Linear => "linear",
+            Self::Shopify => "shopify",
+            Self::ElevenLabs => "elevenlabs",
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
             "stripe" => Some(Self::Stripe),
             "paddle" => Some(Self::Paddle),
             "github" => Some(Self::Github),
-            "standard_webhooks" | "svix" => Some(Self::StandardWebhooks),
+            "standard_webhooks" => Some(Self::StandardWebhooks),
+            "clerk" | "svix" => Some(Self::Clerk),
+            "linear" => Some(Self::Linear),
+            "shopify" => Some(Self::Shopify),
+            "elevenlabs" | "eleven_labs" => Some(Self::ElevenLabs),
             _ => None,
+        }
+    }
+
+    pub const fn signed_timestamp(self) -> SignedTimestamp {
+        match self {
+            Self::Stripe
+            | Self::Paddle
+            | Self::StandardWebhooks
+            | Self::Clerk
+            | Self::ElevenLabs => SignedTimestamp::Header,
+            Self::Linear => SignedTimestamp::Body,
+            Self::Github | Self::Shopify => SignedTimestamp::None,
+        }
+    }
+
+    /// Headers that carry this provider's signature (and signed timestamp), replaced on re-signing.
+    pub const fn signature_headers(self) -> &'static [&'static str] {
+        match self {
+            Self::Stripe => &["stripe-signature"],
+            Self::Paddle => &["paddle-signature"],
+            Self::Github => &["x-hub-signature-256", "x-hub-signature"],
+            Self::StandardWebhooks => &["webhook-signature", "webhook-timestamp"],
+            Self::Clerk => &["svix-signature", "svix-timestamp"],
+            Self::Linear => &["linear-signature", "linear-timestamp"],
+            Self::Shopify => &["x-shopify-hmac-sha256"],
+            Self::ElevenLabs => &["elevenlabs-signature"],
         }
     }
 
     /// Infers the signing scheme from the signature header a delivery carries (case-insensitive).
     pub fn detect(headers: &BTreeMap<String, String>) -> Option<Self> {
         let has = |name: &str| headers.keys().any(|k| k.eq_ignore_ascii_case(name));
-        if has("stripe-signature") {
-            Some(Self::Stripe)
-        } else if has("paddle-signature") {
-            Some(Self::Paddle)
-        } else if has("x-hub-signature-256") {
-            Some(Self::Github)
-        } else if has("webhook-signature") {
-            Some(Self::StandardWebhooks)
-        } else {
-            None
-        }
+        [
+            ("stripe-signature", Self::Stripe),
+            ("paddle-signature", Self::Paddle),
+            ("x-hub-signature-256", Self::Github),
+            ("svix-signature", Self::Clerk),
+            ("webhook-signature", Self::StandardWebhooks),
+            ("linear-signature", Self::Linear),
+            ("x-shopify-hmac-sha256", Self::Shopify),
+            ("elevenlabs-signature", Self::ElevenLabs),
+        ]
+        .into_iter()
+        .find_map(|(header, provider)| has(header).then_some(provider))
     }
 }
 
@@ -148,7 +213,26 @@ pub fn hex_decode(hex: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The HMAC key for a Standard Webhooks / Svix secret: the base64 text after an optional `whsec_`.
+fn svix_key(secret: &str) -> Result<Vec<u8>, HookloomError> {
+    Ok(BASE64.decode(secret.strip_prefix("whsec_").unwrap_or(secret))?)
+}
+
+/// Header prefix a Standard Webhooks style provider signs with: `svix-*` for Clerk (Svix's
+/// default), `webhook-*` for the Standard Webhooks spec.
+const fn svix_prefix(provider: Provider) -> &'static str {
+    if matches!(provider, Provider::Clerk) {
+        "svix"
+    } else {
+        "webhook"
+    }
+}
+
 /// Signs raw webhook bytes according to `provider`'s canonical header scheme.
+///
+/// Linear signs only the body and carries its timestamp inside it (`webhookTimestamp`); the
+/// `linear-timestamp` header set here mirrors `timestamp_sec` but is not signed. Use
+/// [`prepare_replay`] to re-date a Linear body.
 pub fn sign_webhook(
     provider: Provider,
     secret: &str,
@@ -157,44 +241,124 @@ pub fn sign_webhook(
     msg_id: &str,
 ) -> Result<BTreeMap<String, String>, HookloomError> {
     let mut headers = BTreeMap::new();
+    let prefixed = |prefix: String| {
+        let mut signed = prefix.into_bytes();
+        signed.extend_from_slice(raw_body);
+        signed
+    };
     match provider {
         Provider::Stripe => {
-            let mut signed = format!("{timestamp_sec}.").into_bytes();
-            signed.extend_from_slice(raw_body);
-            let mac = hex_encode(&hmac_sha256(secret.as_bytes(), &signed));
+            let mac = hmac_sha256(secret.as_bytes(), &prefixed(format!("{timestamp_sec}.")));
             headers.insert(
                 "stripe-signature".to_owned(),
-                format!("t={timestamp_sec},v1={mac}"),
+                format!("t={timestamp_sec},v1={}", hex_encode(&mac)),
             );
         }
         Provider::Paddle => {
-            let mut signed = format!("{timestamp_sec}:").into_bytes();
-            signed.extend_from_slice(raw_body);
-            let mac = hex_encode(&hmac_sha256(secret.as_bytes(), &signed));
+            let mac = hmac_sha256(secret.as_bytes(), &prefixed(format!("{timestamp_sec}:")));
             headers.insert(
                 "paddle-signature".to_owned(),
-                format!("ts={timestamp_sec};h1={mac}"),
+                format!("ts={timestamp_sec};h1={}", hex_encode(&mac)),
             );
         }
         Provider::Github => {
             let mac = hex_encode(&hmac_sha256(secret.as_bytes(), raw_body));
             headers.insert("x-hub-signature-256".to_owned(), format!("sha256={mac}"));
         }
-        Provider::StandardWebhooks => {
-            let raw_secret = secret.strip_prefix("whsec_").unwrap_or(secret);
-            let key = BASE64.decode(raw_secret)?;
-            let mut signed = format!("{msg_id}.{timestamp_sec}.").into_bytes();
-            signed.extend_from_slice(raw_body);
-            let mac_b64 = BASE64.encode(hmac_sha256(&key, &signed));
-            headers.insert("webhook-id".to_owned(), msg_id.to_owned());
-            headers.insert("webhook-timestamp".to_owned(), timestamp_sec.to_string());
-            headers.insert("webhook-signature".to_owned(), format!("v1,{mac_b64}"));
+        Provider::StandardWebhooks | Provider::Clerk => {
+            let key = svix_key(secret)?;
+            let mac = hmac_sha256(&key, &prefixed(format!("{msg_id}.{timestamp_sec}.")));
+            let prefix = svix_prefix(provider);
+            headers.insert(format!("{prefix}-id"), msg_id.to_owned());
+            headers.insert(format!("{prefix}-timestamp"), timestamp_sec.to_string());
+            headers.insert(
+                format!("{prefix}-signature"),
+                format!("v1,{}", BASE64.encode(mac)),
+            );
+        }
+        Provider::Linear => {
+            let mac = hex_encode(&hmac_sha256(secret.as_bytes(), raw_body));
+            headers.insert("linear-signature".to_owned(), mac);
+            headers.insert(
+                "linear-timestamp".to_owned(),
+                (timestamp_sec * 1_000).to_string(),
+            );
+        }
+        Provider::Shopify => {
+            let mac = BASE64.encode(hmac_sha256(secret.as_bytes(), raw_body));
+            headers.insert("x-shopify-hmac-sha256".to_owned(), mac);
+        }
+        Provider::ElevenLabs => {
+            let mac = hmac_sha256(secret.as_bytes(), &prefixed(format!("{timestamp_sec}.")));
+            headers.insert(
+                "elevenlabs-signature".to_owned(),
+                format!("t={timestamp_sec},v0={}", hex_encode(&mac)),
+            );
         }
     }
     Ok(headers)
 }
 
+const LINEAR_TIMESTAMP_KEY: &[u8] = b"\"webhookTimestamp\"";
+
+/// Rewrites only the digits of a Linear body's top-level `"webhookTimestamp": <ms>` value, leaving
+/// every other byte as captured. Fails if the body has no such numeric field.
+pub fn restamp_linear_body(raw_body: &[u8], timestamp_ms: i64) -> Result<Vec<u8>, HookloomError> {
+    let missing = HookloomError::MalformedBody("no numeric \"webhookTimestamp\" field");
+    let key_at = raw_body
+        .windows(LINEAR_TIMESTAMP_KEY.len())
+        .position(|w| w == LINEAR_TIMESTAMP_KEY)
+        .ok_or(HookloomError::MalformedBody(
+            "no numeric \"webhookTimestamp\" field",
+        ))?;
+    let mut i = key_at + LINEAR_TIMESTAMP_KEY.len();
+    let skip_ws = |mut i: usize| {
+        while raw_body.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    i = skip_ws(i);
+    if raw_body.get(i) != Some(&b':') {
+        return Err(missing);
+    }
+    let start = skip_ws(i + 1);
+    let mut end = start;
+    while raw_body.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+    }
+    if end == start {
+        return Err(missing);
+    }
+    let mut out = Vec::with_capacity(raw_body.len() + 4);
+    out.extend_from_slice(&raw_body[..start]);
+    out.extend_from_slice(timestamp_ms.to_string().as_bytes());
+    out.extend_from_slice(&raw_body[end..]);
+    Ok(out)
+}
+
+/// Signs a replay of `raw_body` dated `timestamp_sec`. Returns the headers and the body to send:
+/// the captured bytes unchanged, except for providers that sign a timestamp inside the body
+/// (Linear), where only that timestamp's digits are rewritten.
+pub fn prepare_replay(
+    provider: Provider,
+    secret: &str,
+    raw_body: &[u8],
+    timestamp_sec: i64,
+    msg_id: &str,
+) -> Result<(BTreeMap<String, String>, Vec<u8>), HookloomError> {
+    let body = match provider.signed_timestamp() {
+        SignedTimestamp::Body => restamp_linear_body(raw_body, timestamp_sec * 1_000)?,
+        SignedTimestamp::Header | SignedTimestamp::None => raw_body.to_vec(),
+    };
+    let headers = sign_webhook(provider, secret, &body, timestamp_sec, msg_id)?;
+    Ok((headers, body))
+}
+
 /// Verifies raw webhook bytes (never re-serialized JSON) against provider headers and replay tolerance.
+///
+/// GitHub and Shopify sign no timestamp, so `tolerance_sec` does not apply to them. Linear's
+/// signed `webhookTimestamp` is read from the body only after the HMAC over the raw bytes matches.
 pub fn verify_webhook(
     provider: Provider,
     secret: &str,
@@ -203,100 +367,168 @@ pub fn verify_webhook(
     now_sec: i64,
     tolerance_sec: i64,
 ) -> Result<(), HookloomError> {
-    let get_hdr = |name: &'static str| -> Result<&str, HookloomError> {
+    let find = |name: &str| {
         headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
-            .ok_or(HookloomError::MissingHeader(name))
+    };
+    let get_hdr = |name: &'static str| find(name).ok_or(HookloomError::MissingHeader(name));
+    let check_mac = |expected: &[u8], provided: &[u8]| {
+        if constant_time_eq(expected, provided) {
+            Ok(())
+        } else {
+            Err(HookloomError::SignatureMismatch)
+        }
+    };
+    let prefixed = |prefix: &str| {
+        let mut signed = prefix.as_bytes().to_vec();
+        signed.extend_from_slice(raw_body);
+        signed
     };
 
     match provider {
         Provider::Stripe => {
             let sig_hdr = get_hdr("stripe-signature")?;
-            let mut ts: Option<i64> = None;
-            let mut v1_hex: Option<&str> = None;
+            let mut ts: Option<(&str, i64)> = None;
+            // Stripe sends one `v1=` per active secret while a secret is being rolled.
+            let mut v1_hexes: Vec<&str> = Vec::new();
             for part in sig_hdr.split(',') {
                 if let Some(t) = part.trim().strip_prefix("t=") {
-                    ts = t.parse::<i64>().ok();
+                    ts = t.parse::<i64>().ok().map(|n| (t, n));
                 } else if let Some(v1) = part.trim().strip_prefix("v1=") {
-                    v1_hex = Some(v1);
+                    v1_hexes.push(v1);
                 }
             }
-            let timestamp_sec = ts.ok_or(HookloomError::MalformedHeader("missing t="))?;
-            let provided = hex_decode(v1_hex.ok_or(HookloomError::MalformedHeader("missing v1="))?)
-                .ok_or(HookloomError::MalformedHeader("invalid v1 hex"))?;
-            check_timestamp(timestamp_sec, now_sec, tolerance_sec)?;
-
-            let mut signed = format!("{timestamp_sec}.").into_bytes();
-            signed.extend_from_slice(raw_body);
-            let expected = hmac_sha256(secret.as_bytes(), &signed);
-            if !constant_time_eq(&expected, &provided) {
-                return Err(HookloomError::SignatureMismatch);
+            let (ts_raw, timestamp_sec) = ts.ok_or(HookloomError::MalformedHeader("missing t="))?;
+            if v1_hexes.is_empty() {
+                return Err(HookloomError::MalformedHeader("missing v1="));
             }
-            Ok(())
+            check_timestamp(timestamp_sec, now_sec, tolerance_sec)?;
+            let expected = hmac_sha256(secret.as_bytes(), &prefixed(&format!("{ts_raw}.")));
+            if v1_hexes
+                .iter()
+                .filter_map(|hex| hex_decode(hex))
+                .any(|candidate| constant_time_eq(&expected, &candidate))
+            {
+                Ok(())
+            } else {
+                Err(HookloomError::SignatureMismatch)
+            }
         }
         Provider::Paddle => {
             let sig_hdr = get_hdr("paddle-signature")?;
-            let mut ts: Option<i64> = None;
+            let mut ts: Option<(&str, i64)> = None;
             let mut h1_hex: Option<&str> = None;
             for part in sig_hdr.split(';') {
                 if let Some(t) = part.trim().strip_prefix("ts=") {
-                    ts = t.parse::<i64>().ok();
+                    ts = t.parse::<i64>().ok().map(|n| (t, n));
                 } else if let Some(h1) = part.trim().strip_prefix("h1=") {
-                    h1_hex = Some(h1);
+                    h1_hex.get_or_insert(h1);
                 }
             }
-            let timestamp_sec = ts.ok_or(HookloomError::MalformedHeader("missing ts="))?;
+            let (ts_raw, timestamp_sec) =
+                ts.ok_or(HookloomError::MalformedHeader("missing ts="))?;
             let provided = hex_decode(h1_hex.ok_or(HookloomError::MalformedHeader("missing h1="))?)
                 .ok_or(HookloomError::MalformedHeader("invalid h1 hex"))?;
             check_timestamp(timestamp_sec, now_sec, tolerance_sec)?;
-
-            let mut signed = format!("{timestamp_sec}:").into_bytes();
-            signed.extend_from_slice(raw_body);
-            let expected = hmac_sha256(secret.as_bytes(), &signed);
-            if !constant_time_eq(&expected, &provided) {
-                return Err(HookloomError::SignatureMismatch);
-            }
-            Ok(())
+            check_mac(
+                &hmac_sha256(secret.as_bytes(), &prefixed(&format!("{ts_raw}:"))),
+                &provided,
+            )
         }
         Provider::Github => {
-            let sig_hdr = get_hdr("x-hub-signature-256")?;
-            let hex_part = sig_hdr
+            let hex_part = get_hdr("x-hub-signature-256")?
                 .strip_prefix("sha256=")
                 .ok_or(HookloomError::MalformedHeader("missing sha256= prefix"))?;
             let provided =
                 hex_decode(hex_part).ok_or(HookloomError::MalformedHeader("invalid sha256 hex"))?;
-            let expected = hmac_sha256(secret.as_bytes(), raw_body);
-            if !constant_time_eq(&expected, &provided) {
-                return Err(HookloomError::SignatureMismatch);
-            }
-            Ok(())
+            check_mac(&hmac_sha256(secret.as_bytes(), raw_body), &provided)
         }
-        Provider::StandardWebhooks => {
-            let msg_id = get_hdr("webhook-id")?;
-            let ts_str = get_hdr("webhook-timestamp")?;
-            let sig_hdr = get_hdr("webhook-signature")?;
+        Provider::StandardWebhooks | Provider::Clerk => {
+            // Svix sends `svix-*` headers by default and `webhook-*` when white-labeled; the
+            // Standard Webhooks spec uses `webhook-*`. Accept either, preferring the provider's own.
+            let (first, second) = if matches!(provider, Provider::Clerk) {
+                ("svix", "webhook")
+            } else {
+                ("webhook", "svix")
+            };
+            let pick = |suffix: &str, missing: &'static str| {
+                find(&format!("{first}-{suffix}"))
+                    .or_else(|| find(&format!("{second}-{suffix}")))
+                    .ok_or(HookloomError::MissingHeader(missing))
+            };
+            let msg_id = pick("id", "webhook-id")?;
+            let ts_str = pick("timestamp", "webhook-timestamp")?;
+            let sig_hdr = pick("signature", "webhook-signature")?;
             let timestamp_sec = ts_str
                 .parse::<i64>()
                 .map_err(|_| HookloomError::MalformedHeader("invalid webhook-timestamp"))?;
             check_timestamp(timestamp_sec, now_sec, tolerance_sec)?;
 
-            let raw_secret = secret.strip_prefix("whsec_").unwrap_or(secret);
-            let key = BASE64.decode(raw_secret)?;
-            let mut signed = format!("{msg_id}.{timestamp_sec}.").into_bytes();
-            signed.extend_from_slice(raw_body);
-            let expected = hmac_sha256(&key, &signed);
-
+            let expected = hmac_sha256(
+                &svix_key(secret)?,
+                &prefixed(&format!("{msg_id}.{ts_str}.")),
+            );
             let matched = sig_hdr
                 .split_whitespace()
                 .filter_map(|token| token.strip_prefix("v1,"))
                 .filter_map(|b64| BASE64.decode(b64).ok())
                 .any(|candidate| constant_time_eq(&expected, &candidate));
-            if !matched {
-                return Err(HookloomError::SignatureMismatch);
+            if matched {
+                Ok(())
+            } else {
+                Err(HookloomError::SignatureMismatch)
+            }
+        }
+        Provider::Linear => {
+            let provided = hex_decode(get_hdr("linear-signature")?.trim()).ok_or(
+                HookloomError::MalformedHeader("invalid linear-signature hex"),
+            )?;
+            check_mac(&hmac_sha256(secret.as_bytes(), raw_body), &provided)?;
+            // Authentic bytes only from here on: read the signed timestamp out of the body.
+            let body: serde_json::Value = serde_json::from_slice(raw_body)
+                .map_err(|_| HookloomError::MalformedBody("Linear body is not JSON"))?;
+            let timestamp_ms = body
+                .get("webhookTimestamp")
+                .and_then(serde_json::Value::as_i64)
+                .ok_or(HookloomError::MalformedBody(
+                    "missing numeric webhookTimestamp",
+                ))?;
+            if (now_sec.saturating_mul(1_000) - timestamp_ms).abs()
+                > tolerance_sec.saturating_mul(1_000)
+            {
+                return Err(HookloomError::TimestampExpired {
+                    timestamp_sec: timestamp_ms.div_euclid(1_000),
+                    now_sec,
+                    tolerance_sec,
+                });
             }
             Ok(())
+        }
+        Provider::Shopify => {
+            let provided = BASE64.decode(get_hdr("x-shopify-hmac-sha256")?.trim())?;
+            check_mac(&hmac_sha256(secret.as_bytes(), raw_body), &provided)
+        }
+        Provider::ElevenLabs => {
+            let sig_hdr = get_hdr("elevenlabs-signature")?;
+            let mut ts: Option<(&str, i64)> = None;
+            let mut v0_hex: Option<&str> = None;
+            for part in sig_hdr.split(',') {
+                if let Some(t) = part.trim().strip_prefix("t=") {
+                    ts = t.parse::<i64>().ok().map(|n| (t, n));
+                } else if let Some(v0) = part.trim().strip_prefix("v0=") {
+                    v0_hex.get_or_insert(v0);
+                }
+            }
+            let (ts_raw, timestamp_sec) = ts.ok_or(HookloomError::MalformedHeader("missing t="))?;
+            let provided = hex_decode(v0_hex.ok_or(HookloomError::MalformedHeader("missing v0="))?)
+                .ok_or(HookloomError::MalformedHeader("invalid v0 hex"))?;
+            check_timestamp(timestamp_sec, now_sec, tolerance_sec)?;
+            check_mac(
+                &hmac_sha256(secret.as_bytes(), &prefixed(&format!("{ts_raw}."))),
+                &provided,
+            )
         }
     }
 }
@@ -468,9 +700,15 @@ pub fn new_delivery_id(now_ms: i64) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedDelivery {
     pub delivery_id: String,
-    pub provider: Provider,
+    /// `None` when no known signature header was present; the delivery is still kept.
+    pub provider: Option<Provider>,
     pub verified: bool,
     pub received_at_ms: i64,
+    /// HTTP method the target received (`POST` for captures recorded before it was stored).
+    pub method: String,
+    /// Path and query the target received, e.g. `/webhooks/stripe?x=1`; `None` for captures
+    /// recorded before it was stored.
+    pub path: Option<String>,
     pub target_status: Option<u16>,
     pub target_duration_ms: Option<u32>,
     pub headers: BTreeMap<String, String>,
@@ -509,10 +747,24 @@ impl CaptureStore {
                  target_status INTEGER,
                  target_duration_ms INTEGER,
                  headers_json TEXT NOT NULL,
-                 raw_body BLOB NOT NULL
+                 raw_body BLOB NOT NULL,
+                 method TEXT,
+                 path TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_captures_time ON captures(received_at_ms DESC);",
         )?;
+        // Vaults created before `method`/`path` existed gain the columns in place.
+        let columns: Vec<String> = self
+            .conn
+            .prepare("SELECT name FROM pragma_table_info('captures')")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        for column in ["method", "path"] {
+            if !columns.iter().any(|c| c == column) {
+                self.conn
+                    .execute_batch(&format!("ALTER TABLE captures ADD COLUMN {column} TEXT"))?;
+            }
+        }
         Ok(())
     }
 
@@ -521,17 +773,19 @@ impl CaptureStore {
         self.conn.execute(
             "INSERT OR REPLACE INTO captures (
                 delivery_id, provider, verified, received_at_ms,
-                target_status, target_duration_ms, headers_json, raw_body
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                target_status, target_duration_ms, headers_json, raw_body, method, path
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 item.delivery_id,
-                item.provider.as_str(),
+                item.provider.map_or(UNKNOWN_PROVIDER, Provider::as_str),
                 i32::from(item.verified),
                 item.received_at_ms,
                 item.target_status,
                 item.target_duration_ms,
                 headers_json,
                 item.raw_body,
+                item.method,
+                item.path,
             ],
         )?;
         Ok(())
@@ -558,8 +812,11 @@ impl CaptureStore {
     }
 }
 
+/// Stored in the `provider` column when no signature scheme was recognized.
+pub const UNKNOWN_PROVIDER: &str = "unknown";
+
 const CAPTURE_COLUMNS: &str = "delivery_id, provider, verified, received_at_ms, \
-     target_status, target_duration_ms, headers_json, raw_body";
+     target_status, target_duration_ms, headers_json, raw_body, method, path";
 
 struct CaptureRow {
     delivery_id: String,
@@ -570,6 +827,8 @@ struct CaptureRow {
     target_duration_ms: Option<u32>,
     headers_json: String,
     raw_body: Vec<u8>,
+    method: Option<String>,
+    path: Option<String>,
 }
 
 fn read_capture_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CaptureRow> {
@@ -582,6 +841,8 @@ fn read_capture_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CaptureRow> {
         target_duration_ms: r.get(5)?,
         headers_json: r.get(6)?,
         raw_body: r.get(7)?,
+        method: r.get(8)?,
+        path: r.get(9)?,
     })
 }
 
@@ -589,9 +850,11 @@ impl CaptureRow {
     fn into_delivery(self) -> Result<CapturedDelivery, HookloomError> {
         Ok(CapturedDelivery {
             delivery_id: self.delivery_id,
-            provider: Provider::parse(&self.provider).unwrap_or(Provider::Github),
+            provider: Provider::parse(&self.provider),
             verified: self.verified,
             received_at_ms: self.received_at_ms,
+            method: self.method.unwrap_or_else(|| "POST".to_owned()),
+            path: self.path,
             target_status: self.target_status,
             target_duration_ms: self.target_duration_ms,
             headers: serde_json::from_str(&self.headers_json)?,
@@ -604,37 +867,196 @@ impl CaptureRow {
 mod tests {
     use super::*;
 
-    #[test]
-    fn signs_and_verifies_all_four_providers_and_rejects_tampering_or_replay() {
-        let raw_body = br#"{"id":"evt_1","type":"invoice.paid"}"#;
-        let now = 1_764_590_000;
+    fn secret_for(provider: Provider) -> &'static str {
+        match provider {
+            Provider::StandardWebhooks | Provider::Clerk => {
+                "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+            }
+            _ => "dev_secret_for_tests",
+        }
+    }
 
-        for (provider, secret) in [
-            (Provider::Stripe, "whsec_test_stripe"),
-            (Provider::Paddle, "pdl_ntfset_test"),
-            (Provider::Github, "gh_hook_secret"),
-            (
-                Provider::StandardWebhooks,
-                "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
-            ),
-        ] {
-            let headers = sign_webhook(provider, secret, raw_body, now, "msg_01jdx").expect("sign");
-            verify_webhook(provider, secret, &headers, raw_body, now + 30, 300)
-                .expect("valid signature passes");
+    #[test]
+    fn signs_and_verifies_every_provider_and_rejects_tampering_or_replay() {
+        let now = 1_764_590_000;
+        for provider in Provider::ALL {
+            let secret = secret_for(provider);
+            let raw_body = format!(
+                "{{\"id\":\"evt_1\",\"type\":\"invoice.paid\",\"webhookTimestamp\":{}}}",
+                now * 1_000
+            )
+            .into_bytes();
+            let headers =
+                sign_webhook(provider, secret, &raw_body, now, "msg_01jdx").expect("sign");
+            verify_webhook(provider, secret, &headers, &raw_body, now + 30, 300)
+                .unwrap_or_else(|err| panic!("{provider:?}: valid signature failed: {err}"));
+            assert_eq!(Provider::detect(&headers), Some(provider), "{provider:?}");
 
             // Any 1-byte whitespace change in raw_body must fail verification.
-            let tampered = br#"{"id": "evt_1","type":"invoice.paid"}"#;
+            let mut tampered = raw_body.clone();
+            tampered.insert(6, b' ');
+            assert!(
+                matches!(
+                    verify_webhook(provider, secret, &headers, &tampered, now + 30, 300),
+                    Err(HookloomError::SignatureMismatch)
+                ),
+                "{provider:?}"
+            );
             assert!(matches!(
-                verify_webhook(provider, secret, &headers, tampered, now + 30, 300),
-                Err(HookloomError::SignatureMismatch)
+                verify_webhook(
+                    provider,
+                    "wrong_secret_value",
+                    &headers,
+                    &raw_body,
+                    now,
+                    300
+                ),
+                Err(HookloomError::SignatureMismatch | HookloomError::Base64(_))
             ));
 
-            if provider != Provider::Github {
-                assert!(matches!(
-                    verify_webhook(provider, secret, &headers, raw_body, now + 900, 300),
-                    Err(HookloomError::TimestampExpired { .. })
-                ));
+            let replayed = verify_webhook(provider, secret, &headers, &raw_body, now + 900, 300);
+            match provider.signed_timestamp() {
+                SignedTimestamp::Header | SignedTimestamp::Body => assert!(
+                    matches!(replayed, Err(HookloomError::TimestampExpired { .. })),
+                    "{provider:?}: {replayed:?}"
+                ),
+                SignedTimestamp::None => assert!(replayed.is_ok(), "{provider:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn matches_independent_reference_vectors() {
+        // Standard Webhooks spec example, verified as Clerk/Svix (`svix-*` headers) and as
+        // white-labeled `webhook-*` headers.
+        let svix_body = br#"{"test": 2432232314}"#;
+        let svix_secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+        let clerk = sign_webhook(
+            Provider::Clerk,
+            svix_secret,
+            svix_body,
+            1_614_265_330,
+            "msg_p5jXN8AQM9LWM0D4loKWxJek",
+        )
+        .expect("sign");
+        assert_eq!(
+            clerk["svix-signature"],
+            "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+        );
+        let white_labeled: BTreeMap<String, String> = clerk
+            .iter()
+            .map(|(k, v)| (k.replace("svix-", "webhook-"), v.clone()))
+            .collect();
+        verify_webhook(
+            Provider::Clerk,
+            svix_secret,
+            &white_labeled,
+            svix_body,
+            1_614_265_330,
+            300,
+        )
+        .expect("white-labeled headers");
+
+        // Vectors computed with `openssl dgst -sha256 -hmac`, not with this crate.
+        let linear_body =
+            br#"{"action":"create","type":"Issue","data":{"id":"iss_1"},"webhookTimestamp":1764590000123}"#;
+        let linear = sign_webhook(
+            Provider::Linear,
+            "lin_wh_secret",
+            linear_body,
+            1_764_590_000,
+            "",
+        )
+        .expect("sign");
+        assert_eq!(
+            linear["linear-signature"],
+            "4c73d4e8361e5569b07dbe489d81aa1aaa9c7b73fd4c43f1bf017268659861fc"
+        );
+        verify_webhook(
+            Provider::Linear,
+            "lin_wh_secret",
+            &linear,
+            linear_body,
+            1_764_590_030,
+            60,
+        )
+        .expect("linear within 60 s");
+        assert!(matches!(
+            verify_webhook(
+                Provider::Linear,
+                "lin_wh_secret",
+                &linear,
+                linear_body,
+                1_764_590_090,
+                60
+            ),
+            Err(HookloomError::TimestampExpired { .. })
+        ));
+
+        let shopify_body = br#"{"id":820982911946154508,"email":"jon@example.com"}"#;
+        let shopify = sign_webhook(
+            Provider::Shopify,
+            "shpss_client_secret",
+            shopify_body,
+            0,
+            "",
+        )
+        .expect("sign");
+        assert_eq!(
+            shopify["x-shopify-hmac-sha256"],
+            "3Cosb8okfhBlqlleDl4AlVGBX6jm2CbpYYnQtRyr2Os="
+        );
+
+        let eleven_body =
+            br#"{"type":"post_call_transcription","event_timestamp":1764590000,"data":{}}"#;
+        let eleven = sign_webhook(
+            Provider::ElevenLabs,
+            "wsec_eleven",
+            eleven_body,
+            1_764_590_000,
+            "",
+        )
+        .expect("sign");
+        assert_eq!(
+            eleven["elevenlabs-signature"],
+            "t=1764590000,v0=3d4e7b35e07385a40e2cfcc0e73dd60f105b93e5dcd61cb95ecce5b5a1824db0"
+        );
+    }
+
+    #[test]
+    fn stripe_accepts_any_v1_while_a_secret_is_rolled() {
+        let body = br#"{"id":"evt_roll"}"#;
+        let new = sign_webhook(Provider::Stripe, "whsec_new", body, 1_000, "").expect("sign");
+        let new_v1 = new["stripe-signature"].split(",v1=").nth(1).expect("v1");
+        let rolled = BTreeMap::from([(
+            "stripe-signature".to_owned(),
+            format!("t=1000,v1={},v1={new_v1}", "00".repeat(32)),
+        )]);
+        verify_webhook(Provider::Stripe, "whsec_new", &rolled, body, 1_000, 300)
+            .expect("second v1");
+    }
+
+    #[test]
+    fn replays_rewrite_only_linears_signed_body_timestamp() {
+        let captured = b"{\"type\":\"Issue\",  \"webhookTimestamp\" :  1700000000000 ,\"x\":1}\n";
+        let (headers, body) =
+            prepare_replay(Provider::Linear, "lin", captured, 1_764_590_000, "").expect("replay");
+        assert_eq!(
+            body,
+            b"{\"type\":\"Issue\",  \"webhookTimestamp\" :  1764590000000 ,\"x\":1}\n"
+        );
+        assert_eq!(headers["linear-timestamp"], "1764590000000");
+        verify_webhook(Provider::Linear, "lin", &headers, &body, 1_764_590_010, 60).expect("valid");
+        assert!(matches!(
+            restamp_linear_body(br#"{"webhookTimestamp":"soon"}"#, 1),
+            Err(HookloomError::MalformedBody(_))
+        ));
+        assert!(restamp_linear_body(b"{}", 1).is_err());
+
+        // Header-timestamped and untimestamped providers keep the captured bytes exactly.
+        for provider in [Provider::Stripe, Provider::Github, Provider::Shopify] {
+            let (_, body) = prepare_replay(provider, "s", captured, 1, "m").expect("replay");
+            assert_eq!(body, captured);
         }
     }
 
@@ -651,9 +1073,11 @@ mod tests {
         store
             .record(&CapturedDelivery {
                 delivery_id: "del_1".to_owned(),
-                provider: Provider::Stripe,
+                provider: Some(Provider::Stripe),
                 verified: true,
                 received_at_ms: 1_764_590_000_000,
+                method: "POST".to_owned(),
+                path: Some("/webhooks/stripe".to_owned()),
                 target_status: Some(200),
                 target_duration_ms: Some(14),
                 headers: BTreeMap::new(),
@@ -704,9 +1128,11 @@ mod tests {
             store
                 .record(&CapturedDelivery {
                     delivery_id: new_delivery_id(1_764_590_000_123),
-                    provider: Provider::Stripe,
+                    provider: Some(Provider::Stripe),
                     verified: true,
                     received_at_ms: 1_764_590_000_123,
+                    method: "POST".to_owned(),
+                    path: None,
                     target_status: Some(200),
                     target_duration_ms: Some(1),
                     headers: BTreeMap::new(),
@@ -727,24 +1153,80 @@ mod tests {
     }
 
     #[test]
+    fn migrates_old_vaults_and_keeps_unknown_provider_captures() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("old.db");
+        // Schema and rows as written before `method`/`path` and unknown providers existed.
+        let old = Connection::open(&path).expect("old db");
+        old.execute_batch(
+            "CREATE TABLE captures (
+                 delivery_id TEXT PRIMARY KEY, provider TEXT NOT NULL, verified INTEGER NOT NULL,
+                 received_at_ms INTEGER NOT NULL, target_status INTEGER, target_duration_ms INTEGER,
+                 headers_json TEXT NOT NULL, raw_body BLOB NOT NULL);
+             INSERT INTO captures VALUES ('del_old', 'stripe', 1, 5, 200, 3, '{}', X'7B7D');",
+        )
+        .expect("old rows");
+        drop(old);
+
+        let mut store = CaptureStore::open(&path).expect("migrated");
+        let legacy = store.get("del_old").expect("get").expect("row");
+        assert_eq!(legacy.provider, Some(Provider::Stripe));
+        assert_eq!((legacy.method.as_str(), legacy.path), ("POST", None));
+        assert_eq!(legacy.raw_body, b"{}");
+
+        let unknown = CapturedDelivery {
+            delivery_id: "del_unknown".to_owned(),
+            provider: None,
+            verified: false,
+            received_at_ms: 6,
+            method: "PUT".to_owned(),
+            path: Some("/hooks/custom?tenant=a".to_owned()),
+            target_status: Some(204),
+            target_duration_ms: Some(1),
+            headers: BTreeMap::from([("x-custom-signature".to_owned(), "abc".to_owned())]),
+            raw_body: b"a=1&b=2".to_vec(),
+        };
+        store.record(&unknown).expect("record unknown");
+        assert_eq!(store.get("del_unknown").expect("get"), Some(unknown));
+        // Reopening an already migrated vault is a no-op.
+        drop(store);
+        assert_eq!(
+            CaptureStore::open(&path)
+                .expect("reopen")
+                .list_recent(5)
+                .expect("list")
+                .len(),
+            2
+        );
+    }
+
+    #[test]
     fn detects_provider_from_signature_headers() {
         let with = |name: &str| BTreeMap::from([(name.to_owned(), "x".to_owned())]);
+        for (header, provider) in [
+            ("Stripe-Signature", Provider::Stripe),
+            ("paddle-signature", Provider::Paddle),
+            ("X-Hub-Signature-256", Provider::Github),
+            ("webhook-signature", Provider::StandardWebhooks),
+            ("svix-signature", Provider::Clerk),
+            ("Linear-Signature", Provider::Linear),
+            ("X-Shopify-Hmac-Sha256", Provider::Shopify),
+            ("ElevenLabs-Signature", Provider::ElevenLabs),
+        ] {
+            assert_eq!(Provider::detect(&with(header)), Some(provider), "{header}");
+        }
+        assert_eq!(Provider::detect(&with("content-type")), None);
+        for provider in Provider::ALL {
+            assert_eq!(Provider::parse(provider.as_str()), Some(provider));
+            assert_eq!(
+                serde_json::to_value(provider).expect("json"),
+                provider.as_str()
+            );
+        }
+        assert_eq!(Provider::parse("svix"), Some(Provider::Clerk));
         assert_eq!(
-            Provider::detect(&with("Stripe-Signature")),
-            Some(Provider::Stripe)
-        );
-        assert_eq!(
-            Provider::detect(&with("paddle-signature")),
-            Some(Provider::Paddle)
-        );
-        assert_eq!(
-            Provider::detect(&with("X-Hub-Signature-256")),
-            Some(Provider::Github)
-        );
-        assert_eq!(
-            Provider::detect(&with("webhook-signature")),
+            Provider::parse("Standard-Webhooks"),
             Some(Provider::StandardWebhooks)
         );
-        assert_eq!(Provider::detect(&with("content-type")), None);
     }
 }
