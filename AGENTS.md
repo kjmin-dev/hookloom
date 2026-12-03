@@ -4,15 +4,15 @@
 
 ## Directory map
 
-| Path                   | Ownership                                                                                                                                      |
-| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `crates/hookloom-core` | RFC 2104 HMAC-SHA256, constant-time comparison, provider header signers/verifiers, `ChaosPlanner`, `TunnelEnvelope`, and SQLite `CaptureStore` |
-| `crates/hookloom-cli`  | `hookloom` CLI: local HTTP wiretap, `connect` tunnel client, `chaos run` replay executor, and capture API                                      |
-| `packages/codegen`     | `@hookloom/codegen`: multi-sample JSON schema merger, Zod code emitter, and Vitest idempotency test suite generator                            |
-| `apps/relay-worker`    | `@hookloom/relay-worker`: Cloudflare Worker + Durable Object WebSocket tunnel relay                                                            |
-| `apps/console`         | `@hookloom/console`: interactive capture, chaos, and codegen UI                                                                                |
-| `docs/design.md`       | Canonical cryptographic, raw-byte, tunnel, and chaos design                                                                                    |
-| `fixtures/tunnel`      | Wire-format fixtures for `TunnelEnvelope`; the Rust and TypeScript tests both check against them                                               |
+| Path                   | Ownership                                                                                                                                                                     |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/hookloom-core` | RFC 2104 HMAC-SHA256, constant-time comparison, provider header signers/verifiers, `ChaosPlanner`, `TunnelEnvelope`, SQLite `CaptureStore`, and `simulate` scenario templates |
+| `crates/hookloom-cli`  | `hookloom` CLI: local HTTP wiretap, `connect` tunnel client, `chaos run` replay executor, `simulate` event chains, and capture API                                            |
+| `packages/codegen`     | `@hookloom/codegen`: multi-sample JSON schema merger, Zod code emitter, and Vitest idempotency test suite generator                                                           |
+| `apps/relay-worker`    | `@hookloom/relay-worker`: Cloudflare Worker + Durable Object WebSocket tunnel relay                                                                                           |
+| `apps/console`         | `@hookloom/console`: interactive capture, chaos, and codegen UI                                                                                                               |
+| `docs/design.md`       | Canonical cryptographic, raw-byte, tunnel, and chaos design                                                                                                                   |
+| `fixtures/tunnel`      | Wire-format fixtures for `TunnelEnvelope`; the Rust and TypeScript tests both check against them                                                                              |
 
 ## Engineering invariants
 

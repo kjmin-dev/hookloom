@@ -4,7 +4,7 @@
 
 Local-first webhook wiretap, self-hosted Cloudflare Workers + Durable Objects tunnel, constant-time HMAC verifier, and idempotency chaos studio.
 
-Hookloom captures exact raw webhook payload bytes before any JSON re-serialization, verifies provider signatures (Stripe, Paddle, GitHub, Standard Webhooks / Svix) in constant time with replay-window enforcement, stress-tests local handlers with seeded chaos schedules (`DuplicateStorm`, `OutOfOrderBurst`, `ExpiredTimestampReplay`, `LatencyJitter`), and compiles multi-sample captures directly into Zod schemas and ready-to-run Vitest idempotency regression suites.
+Hookloom captures exact raw webhook payload bytes before any JSON re-serialization, verifies provider signatures (Stripe, Paddle, GitHub, Standard Webhooks, Clerk / Svix, Linear, Shopify, ElevenLabs) in constant time with replay-window enforcement, fires realistic signed provider event chains offline (`hookloom simulate`), stress-tests local handlers with seeded chaos schedules (`DuplicateStorm`, `OutOfOrderBurst`, `ExpiredTimestampReplay`, `LatencyJitter`), and compiles multi-sample captures directly into Zod schemas and ready-to-run Vitest idempotency regression suites.
 
 - [Wiretap, HMAC, and chaos architecture](docs/design.md) — raw-byte preservation invariants, dual-mode local + self-hosted Durable Object tunnel protocol, and chaos planner semantics.
 - [Roadmap and acceptance gates](ROADMAP.md) — milestone plan and cryptographic/chaos verification targets.
@@ -15,7 +15,7 @@ Hookloom captures exact raw webhook payload bytes before any JSON re-serializati
 | Path                   | Stack                                               | Purpose                                                                                                    |
 | ---------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | `crates/hookloom-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | Constant-time RFC 2104 HMAC signers/verifiers, `CaptureStore`, `TunnelEnvelope`, and seeded `ChaosPlanner` |
-| `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` single binary (`listen`, `connect`, `chaos plan`, `chaos run`, `sign`, `seed`)                  |
+| `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` single binary (`listen`, `connect`, `simulate`, `chaos plan`, `chaos run`, `sign`, `seed`)      |
 | `packages/codegen`     | TypeScript 7.1 (`tsrs`)                             | `@hookloom/codegen` multi-sample JSON -> Zod schema compiler and Vitest idempotency suite generator        |
 | `apps/relay-worker`    | Cloudflare Workers, Durable Objects, TypeScript 7.1 | Self-hostable edge relay: `/ingest/:endpointId` ingress, `/connect/:endpointId` token-gated CLI WebSocket  |
 | `apps/console`         | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | Capture vault inspector, live Zod/Vitest codegen previewer, and endpoint latency chart                     |
@@ -33,8 +33,10 @@ Sign payloads, generate chaos schedules, or run the local wiretap from the CLI:
 ```sh
 cargo run -p hookloom -- sign --provider stripe --secret whsec_dev --payload '{"id":"evt_1"}'
 cargo run -p hookloom -- chaos plan --events evt_created,evt_paid --copies 5
-cargo run -p hookloom -- listen --listen 127.0.0.1:4242 --provider stripe --secret whsec_dev
+cargo run -p hookloom -- listen --listen 127.0.0.1:4242 --secret whsec_dev
 ```
+
+`listen` and `connect` detect the provider from the signature header unless `--provider` is given, and record unsigned or unrecognized deliveries too (provider `unknown`), with their HTTP method and path.
 
 ## Receive real webhooks through your own relay
 
@@ -61,6 +63,18 @@ Each delivery reaches your app with the exact bytes and headers the provider sen
 
 To run the whole path locally on workerd (relay, CLI and an HMAC-verifying target), run `mise run e2e:tunnel`.
 
+## Simulate provider event chains offline
+
+Fire a realistic, signed event chain at your handler without any provider account:
+
+```sh
+cargo run -p hookloom -- simulate stripe subscription-lifecycle \
+  --target http://localhost:3000/webhooks/stripe --secret whsec_dev
+cargo run -p hookloom -- simulate --list
+```
+
+Each chain shares its customer, subscription, order or issue IDs across events, carries the provider's own metadata headers, and is signed over the exact bytes at timestamps one second apart ending now. Scenarios cover Stripe (`subscription-lifecycle`, `payment-failure`), Paddle, GitHub (`pull-request-lifecycle`), Standard Webhooks, Clerk (`user-lifecycle`), Linear (`issue-lifecycle`), Shopify (`order-lifecycle`) and ElevenLabs (`post-call`, `call-failure`). The command exits `3` if any delivery is not answered with a 2xx. `--dry-run` prints the signed requests, `--seed` and `--at` make the bytes reproducible, and `--db hookloom.db` records the chain so `chaos run` can replay it. Details are in [docs/design.md](docs/design.md#7-offline-provider-simulation).
+
 ## Replay captures under chaos
 
 Replay what you captured at your handler and fail when it is not idempotent:
@@ -71,7 +85,7 @@ cargo run -p hookloom -- chaos run --db hookloom.db \
   --mode duplicate-storm --copies 32 --secret whsec_...
 ```
 
-The exact captured bytes are re-signed with `--secret` at the current timestamp and released through a barrier, so all copies of an event arrive together. Responses are diffed per event: a 5xx, different statuses, or different bodies across copies (a new order ID per copy, for example) are findings, and the command exits `3`. Other modes are `out-of-order`, `expired-timestamp` (fails if a 15-minute-old signature is accepted) and `latency-jitter`; `--json` prints the full report. Modes, findings and exit codes are specified in [docs/design.md](docs/design.md#6-chaos-replay-executor).
+The exact captured bytes are re-signed with `--secret` at the current timestamp and released through a barrier, so all copies of an event arrive together. Responses are diffed per event: a 5xx, different statuses, or different bodies across copies (a new order ID per copy, for example) are findings, and the command exits `3`. Replays keep the captured HTTP method, and a `--target` that is only an origin (`http://localhost:3000`) sends each replay to the path it was originally delivered to. Other modes are `out-of-order`, `expired-timestamp` (fails if a 15-minute-old signature is accepted) and `latency-jitter`; `--json` prints the full report. Modes, findings and exit codes are specified in [docs/design.md](docs/design.md#6-chaos-replay-executor).
 
 ## Chaos Studio console
 
