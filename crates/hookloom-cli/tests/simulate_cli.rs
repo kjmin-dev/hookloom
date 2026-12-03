@@ -1,0 +1,314 @@
+//! Milestone 4 exit criteria: `hookloom simulate <provider> <scenario>` (the real binary) fires
+//! signed, realistic event chains offline at a handler that verifies every provider's signature,
+//! and its recorded deliveries feed straight into `hookloom chaos run`.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use hookloom_core::simulate::SCENARIOS;
+use hookloom_core::{CaptureStore, Provider, verify_webhook};
+use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt as _, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use serde_json::Value;
+use tokio::net::TcpListener;
+
+const SVIX_SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+const DEV_SECRET: &str = "dev_secret_for_simulate";
+
+fn secret_for(provider: Provider) -> &'static str {
+    match provider {
+        Provider::StandardWebhooks | Provider::Clerk => SVIX_SECRET,
+        _ => DEV_SECRET,
+    }
+}
+
+fn now_sec() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+#[derive(Default)]
+struct Receiver {
+    /// `(provider, exact body)` of every delivery that verified, in arrival order.
+    verified: Mutex<Vec<(Provider, Vec<u8>)>>,
+    counter: AtomicU64,
+}
+
+fn reply(status: StatusCode, body: String) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::from(body)));
+    *response.status_mut() = status;
+    response
+}
+
+/// `/hooks/<provider>` verifies with that provider's scheme and a 60 s window; `/dedupe` answers
+/// with the event's own ID (idempotent); `/counter` answers with a fresh number per delivery.
+async fn handle(receiver: Arc<Receiver>, req: Request<Incoming>) -> Response<Full<Bytes>> {
+    let path = req.uri().path().to_owned();
+    let headers: BTreeMap<String, String> = req
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+        .collect();
+    let raw = req
+        .into_body()
+        .collect()
+        .await
+        .map_or_default(|c| c.to_bytes().to_vec());
+
+    if let Some(name) = path.strip_prefix("/hooks/") {
+        let Some(provider) = Provider::parse(name) else {
+            return reply(StatusCode::NOT_FOUND, "unknown provider".to_owned());
+        };
+        return match verify_webhook(
+            provider,
+            secret_for(provider),
+            &headers,
+            &raw,
+            now_sec(),
+            60,
+        ) {
+            Ok(()) => {
+                receiver
+                    .verified
+                    .lock()
+                    .expect("verified")
+                    .push((provider, raw));
+                reply(StatusCode::OK, "{\"ok\":true}".to_owned())
+            }
+            Err(err) => reply(StatusCode::UNAUTHORIZED, err.to_string()),
+        };
+    }
+    let event_id = serde_json::from_slice::<Value>(&raw)
+        .ok()
+        .and_then(|v| v["id"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    match path.as_str() {
+        "/dedupe" => reply(StatusCode::OK, format!("{{\"event\":\"{event_id}\"}}")),
+        "/counter" => {
+            let n = receiver.counter.fetch_add(1, Ordering::SeqCst);
+            reply(StatusCode::OK, format!("{{\"order_id\":{n}}}"))
+        }
+        _ => reply(StatusCode::NOT_FOUND, "no route".to_owned()),
+    }
+}
+
+async fn spawn_receiver() -> (SocketAddr, Arc<Receiver>) {
+    let receiver = Arc::new(Receiver::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let shared = Arc::clone(&receiver);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let receiver = Arc::clone(&shared);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req| {
+                    let receiver = Arc::clone(&receiver);
+                    async move { Ok::<_, Infallible>(handle(receiver, req).await) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    (addr, receiver)
+}
+
+struct Run {
+    code: i32,
+    stdout: Value,
+    stderr: String,
+}
+
+async fn hookloom(args: Vec<String>) -> Run {
+    tokio::task::spawn_blocking(move || {
+        let output = Command::new(env!("CARGO_BIN_EXE_hookloom"))
+            .args(&args)
+            .env_remove("HOOKLOOM_WEBHOOK_SECRET")
+            .output()
+            .expect("run hookloom");
+        Run {
+            code: output.status.code().unwrap_or(-1),
+            stdout: serde_json::from_slice(&output.stdout).unwrap_or(Value::Null),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    })
+    .await
+    .expect("join")
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_scenario_reaches_a_verifying_handler_in_order() {
+    let (addr, receiver) = spawn_receiver().await;
+    let at = now_sec().to_string();
+
+    for info in SCENARIOS {
+        let provider = info.provider.as_str();
+        let common = strings(&[
+            "simulate",
+            provider,
+            info.name,
+            "--secret",
+            secret_for(info.provider),
+            "--seed",
+            "9",
+            "--at",
+            &at,
+        ]);
+
+        let dry = hookloom([&common[..], &strings(&["--dry-run"])].concat()).await;
+        assert_eq!(dry.code, 0, "{provider}/{}: {}", info.name, dry.stderr);
+        let planned: Vec<String> = dry
+            .stdout
+            .as_array()
+            .expect("dry-run array")
+            .iter()
+            .map(|d| d["body"].as_str().expect("body").to_owned())
+            .collect();
+
+        receiver.verified.lock().expect("verified").clear();
+        let target = format!("http://{addr}/hooks/{provider}");
+        let sent =
+            hookloom([&common[..], &strings(&["--target", &target, "--json"])].concat()).await;
+        assert_eq!(sent.code, 0, "{provider}/{}: {}", info.name, sent.stderr);
+        let statuses: Vec<u64> = sent.stdout["deliveries"]
+            .as_array()
+            .expect("deliveries")
+            .iter()
+            .map(|d| d["status_code"].as_u64().expect("status"))
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![200; planned.len()],
+            "{provider}/{}",
+            info.name
+        );
+
+        // The handler verified every delivery, in chain order, over exactly the planned bytes.
+        let verified = receiver.verified.lock().expect("verified").clone();
+        let bodies: Vec<String> = verified
+            .iter()
+            .map(|(p, body)| {
+                assert_eq!(*p, info.provider);
+                String::from_utf8(body.clone()).expect("utf8")
+            })
+            .collect();
+        assert_eq!(bodies, planned, "{provider}/{}", info.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handler_with_another_secret_fails_the_run() {
+    let (addr, _receiver) = spawn_receiver().await;
+    let run = hookloom(strings(&[
+        "simulate",
+        "shopify",
+        "order-lifecycle",
+        "--secret",
+        "not_the_handlers_secret",
+        "--target",
+        &format!("http://{addr}/hooks/shopify"),
+        "--json",
+    ]))
+    .await;
+    assert_eq!(run.code, 3, "{}", run.stderr);
+    assert!(run.stderr.contains("FAIL: 4 of 4"), "{}", run.stderr);
+    assert_eq!(run.stdout["deliveries"][0]["status_code"], 401);
+
+    let missing = hookloom(strings(&[
+        "simulate",
+        "stripe",
+        "payment-failure",
+        "--dry-run",
+    ]))
+    .await;
+    assert_eq!(missing.code, 1);
+    assert!(missing.stderr.contains("--secret"), "{}", missing.stderr);
+}
+
+fn vault_rows(path: &Path) -> Vec<hookloom_core::CapturedDelivery> {
+    CaptureStore::open(path)
+        .expect("vault")
+        .list_recent(100)
+        .expect("list")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simulated_chains_feed_chaos_run() {
+    let (addr, _receiver) = spawn_receiver().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault = dir.path().join("vault.db");
+    let vault_arg = vault.display().to_string();
+
+    let recorded = hookloom(strings(&[
+        "simulate",
+        "stripe",
+        "subscription-lifecycle",
+        "--secret",
+        DEV_SECRET,
+        "--target",
+        &format!("http://{addr}/hooks/stripe"),
+        "--db",
+        &vault_arg,
+    ]))
+    .await;
+    assert_eq!(recorded.code, 0, "{}", recorded.stderr);
+    let rows = vault_rows(&vault);
+    assert_eq!(rows.len(), 7);
+    assert!(rows.iter().all(|r| r.provider == Some(Provider::Stripe)
+        && r.method == "POST"
+        && r.path.as_deref() == Some("/hooks/stripe")
+        && r.target_status == Some(200)));
+
+    let chaos = |route: &str| {
+        strings(&[
+            "chaos",
+            "run",
+            "--json",
+            "--db",
+            &vault_arg,
+            "--count",
+            "7",
+            "--copies",
+            "3",
+            "--secret",
+            DEV_SECRET,
+            "--target",
+            &format!("http://{addr}{route}"),
+        ])
+    };
+    // Origin-only target: every replay goes back to the recorded `/hooks/stripe` and verifies.
+    let replayed = hookloom(chaos("")).await;
+    assert_eq!(replayed.code, 0, "{}", replayed.stderr);
+    let deliveries = replayed.stdout["deliveries"]
+        .as_array()
+        .expect("deliveries");
+    assert_eq!(deliveries.len(), 21);
+    assert!(
+        deliveries
+            .iter()
+            .all(|d| d["url"] == format!("http://{addr}/hooks/stripe") && d["status_code"] == 200)
+    );
+
+    assert_eq!(hookloom(chaos("/dedupe")).await.code, 0);
+    let counter = hookloom(chaos("/counter")).await;
+    assert_eq!(counter.code, 3, "{}", counter.stderr);
+    assert!(
+        counter.stderr.contains("body_divergence"),
+        "{}",
+        counter.stderr
+    );
+}
