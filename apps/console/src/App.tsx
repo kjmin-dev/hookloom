@@ -217,7 +217,9 @@ export function App() {
                     {item.provider}
                   </span>
                   <span className="font-medium text-zinc-100">{item.eventName}</span>
-                  <p className="truncate font-mono text-xs text-zinc-500">{item.id}</p>
+                  <p className="truncate font-mono text-xs text-zinc-500">
+                    {item.method} {item.path ?? '(path not recorded)'} · {item.id}
+                  </p>
                 </div>
                 <div className="flex shrink-0 flex-col items-end gap-1">
                   <StatusBadge capture={item} />

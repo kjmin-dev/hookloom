@@ -1,6 +1,16 @@
 /** Capture records served by `hookloom listen` / `hookloom connect` at `GET /api/captures`. */
 
-export type ProviderName = 'stripe' | 'paddle' | 'github' | 'standard_webhooks';
+export type ProviderName =
+  | 'stripe'
+  | 'paddle'
+  | 'github'
+  | 'standard_webhooks'
+  | 'clerk'
+  | 'linear'
+  | 'shopify'
+  | 'elevenlabs'
+  /** No recognized signature header (`provider: null` from the API). */
+  | 'unknown';
 
 export interface CaptureRecord {
   readonly id: string;
@@ -8,6 +18,9 @@ export interface CaptureRecord {
   readonly eventName: string;
   readonly verified: boolean;
   readonly receivedAtMs: number;
+  /** HTTP method and path the handler received; `path` is null for captures recorded before it was stored. */
+  readonly method: string;
+  readonly path: string | null;
   readonly targetStatus: number | null;
   readonly durationMs: number | null;
   readonly headers: Readonly<Record<string, string>>;
@@ -22,7 +35,17 @@ export interface LatencyPoint {
   readonly value: number;
 }
 
-const PROVIDERS: readonly ProviderName[] = ['stripe', 'paddle', 'github', 'standard_webhooks'];
+const PROVIDERS: readonly ProviderName[] = [
+  'stripe',
+  'paddle',
+  'github',
+  'standard_webhooks',
+  'clerk',
+  'linear',
+  'shopify',
+  'elevenlabs',
+  'unknown',
+];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -50,7 +73,11 @@ export function parsePayload(rawBody: string): Readonly<Record<string, unknown>>
   }
 }
 
-/** Event name as each provider labels it: `type` (Stripe, Standard Webhooks), `event_type` (Paddle), `X-GitHub-Event` + `action` (GitHub). */
+/**
+ * Event name as each provider labels it: `type` (Stripe, Standard Webhooks, Clerk, ElevenLabs),
+ * `event_type` (Paddle), `X-GitHub-Event` + `action` (GitHub), `type` + `action` (Linear), and the
+ * `X-Shopify-Topic` header (Shopify).
+ */
 export function deriveEventName(
   provider: ProviderName,
   headers: Readonly<Record<string, string>>,
@@ -60,29 +87,43 @@ export function deriveEventName(
     const value = payload?.[name];
     return typeof value === 'string' && value.length > 0 ? value : null;
   };
-  if (provider === 'github') {
-    const event = Object.entries(headers).find(([k]) => k.toLowerCase() === 'x-github-event')?.[1];
-    const action = field('action');
-    if (event) return action ? `${event}.${action}` : event;
-    return action ?? 'github.unknown';
+  const header = (name: string): string | undefined =>
+    Object.entries(headers).find(([k]) => k.toLowerCase() === name)?.[1];
+  switch (provider) {
+    case 'github': {
+      const event = header('x-github-event');
+      const action = field('action');
+      if (event) return action ? `${event}.${action}` : event;
+      return action ?? 'github.unknown';
+    }
+    case 'paddle':
+      return field('event_type') ?? field('type') ?? 'paddle.unknown';
+    case 'linear': {
+      const kind = field('type') ?? header('linear-event');
+      const action = field('action');
+      if (kind) return action ? `${kind}.${action}` : kind;
+      return 'linear.unknown';
+    }
+    case 'shopify':
+      return header('x-shopify-topic') ?? 'shopify.unknown';
+    default:
+      return field('type') ?? `${provider}.unknown`;
   }
-  if (provider === 'paddle') return field('event_type') ?? field('type') ?? 'paddle.unknown';
-  return field('type') ?? `${provider}.unknown`;
 }
 
 function parseCapture(value: unknown): CaptureRecord | null {
   if (!isRecord(value)) return null;
   const id = value['delivery_id'];
-  const provider = value['provider'];
+  // `null` (no recognized signature) and names from a newer CLI both show as `unknown`,
+  // so no capture disappears from the list.
+  const providerValue = value['provider'];
+  const provider: ProviderName = isProvider(providerValue) ? providerValue : 'unknown';
+  const method = value['method'];
+  const path = value['path'];
   const rawB64 = value['raw_body_base64'];
   const headersValue = value['headers'];
   const receivedAt = value['received_at_ms'];
-  if (
-    typeof id !== 'string' ||
-    !isProvider(provider) ||
-    typeof rawB64 !== 'string' ||
-    typeof receivedAt !== 'number'
-  ) {
+  if (typeof id !== 'string' || typeof rawB64 !== 'string' || typeof receivedAt !== 'number') {
     return null;
   }
   const headers: Record<string, string> = {};
@@ -104,6 +145,8 @@ function parseCapture(value: unknown): CaptureRecord | null {
     eventName: deriveEventName(provider, headers, payload),
     verified: value['verified'] === true,
     receivedAtMs: receivedAt,
+    method: typeof method === 'string' && method.length > 0 ? method : 'POST',
+    path: typeof path === 'string' ? path : null,
     targetStatus: optionalNumber(value['target_status']),
     durationMs: optionalNumber(value['target_duration_ms']),
     headers,
@@ -164,11 +207,14 @@ export function schemaNameFor(provider: ProviderName, eventName: string): string
   return /^[A-Za-z]/.test(name) ? name : `Webhook${name}`;
 }
 
-/** The `hookloom chaos run` invocation that replays one capture as a duplicate storm. */
+/**
+ * The `hookloom chaos run` invocation that replays one capture as a duplicate storm. The target is
+ * an origin, so the replay goes to the path the capture was originally delivered to.
+ */
 export function chaosRunCommand(deliveryId: string, copies: number): string {
   return [
     'hookloom chaos run --db hookloom.db',
-    '  --target http://localhost:3000/webhooks',
+    '  --target http://localhost:3000',
     `  --delivery ${deliveryId}`,
     `  --mode duplicate-storm --copies ${copies}`,
     '  --secret "$HOOKLOOM_WEBHOOK_SECRET"',
