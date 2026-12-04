@@ -4,7 +4,7 @@
 
 웹훅(Webhook) 개발과 검증을 위한 로컬 퍼스트 와이어탭 · 셀프호스트 Cloudflare Workers/Durable Objects 터널 · 상수 시간 HMAC 서명 검증기 · 멱등성 카오스 스튜디오입니다.
 
-외부 SaaS 터널 계정에 종속되지 않고 오프라인에서도 Rust 단일 바이너리(`hookloom`)만으로 Stripe, Paddle, GitHub, Standard Webhooks(Svix) 서명 생성·검증과 멱등성 스트레스 테스트(동시 중복 폭격, 이벤트 역순 도착, 만료 타임스탬프 재생, 지연 지터)를 수행할 수 있으며, 실제 외부 수신이 필요할 때는 레포 내 Cloudflare Worker + Durable Object를 본인 계정에 배포해 원본 바이트 손실 없이 연결합니다.
+외부 SaaS 터널 계정에 종속되지 않고 오프라인에서도 Rust 단일 바이너리(`hookloom`)만으로 Stripe, Paddle, GitHub, Standard Webhooks, Clerk(Svix), Linear, Shopify, ElevenLabs 서명 생성·검증, 실제와 같은 서명된 이벤트 체인 시뮬레이션(`hookloom simulate`), 멱등성 스트레스 테스트(동시 중복 폭격, 이벤트 역순 도착, 만료 타임스탬프 재생, 지연 지터)를 수행할 수 있으며, 실제 외부 수신이 필요할 때는 레포 내 Cloudflare Worker + Durable Object를 본인 계정에 배포해 원본 바이트 손실 없이 연결합니다.
 
 - [설계 문서](docs/design.md) — 원본 바이트(Raw-byte) 보존 원칙, 상수 시간 HMAC 비교, 카오스 스케줄러, DO 터널 프로토콜 명세
 - [로드맵 및 검증 기준](ROADMAP.md) — 마일스톤과 보안·정합성 검증 게이트
@@ -12,13 +12,13 @@
 
 ## 구성
 
-| 경로                   | 스택                                                | 역할                                                                                                  |
-| ---------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `crates/hookloom-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | 4대 프로바이더 상수 시간 HMAC 서명·검증, `CaptureStore`, 카오스 플래너                                |
-| `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` CLI 및 로컬 HTTP 와이어탭 (`listen`, `connect`, `chaos plan`, `chaos run`, `sign`, `seed`) |
-| `packages/codegen`     | TypeScript 7.1 (`tsrs`)                             | `@hookloom/codegen` 다중 샘플 Zod 스키마 추론기 및 Vitest 멱등성 회귀 테스트 생성기                   |
-| `apps/relay-worker`    | Cloudflare Workers, Durable Objects, TypeScript 7.1 | 원클릭 셀프호스트 WebSocket 엣지 릴레이                                                               |
-| `apps/console`         | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | 웹훅 캡처 보트, 실시간 Zod/Vitest 코드젠 프리뷰, 응답 지연 차트 콘솔                                  |
+| 경로                   | 스택                                                | 역할                                                                                                              |
+| ---------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `crates/hookloom-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | 8개 프로바이더 상수 시간 HMAC 서명·검증, `CaptureStore`, 카오스 플래너, 시뮬레이션 시나리오                       |
+| `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` CLI 및 로컬 HTTP 와이어탭 (`listen`, `connect`, `simulate`, `chaos plan`, `chaos run`, `sign`, `seed`) |
+| `packages/codegen`     | TypeScript 7.1 (`tsrs`)                             | `@hookloom/codegen` 다중 샘플 Zod 스키마 추론기 및 Vitest 멱등성 회귀 테스트 생성기                               |
+| `apps/relay-worker`    | Cloudflare Workers, Durable Objects, TypeScript 7.1 | 원클릭 셀프호스트 WebSocket 엣지 릴레이                                                                           |
+| `apps/console`         | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | 웹훅 캡처 보트, 실시간 Zod/Vitest 코드젠 프리뷰, 응답 지연 차트 콘솔                                              |
 
 ## 시작하기
 
@@ -49,9 +49,21 @@ cargo run -p hookloom -- connect \
   --secret whsec_...
 ```
 
-웹훅은 프로바이더가 보낸 바이트와 헤더 그대로 로컬 앱에 전달됩니다. 릴레이는 로컬 앱의 응답 코드를 프로바이더에 그대로 돌려주고, CLI는 전달 내역·응답 코드·지연 시간을 `hookloom.db`에 기록합니다. `--secret`은 선택 사항으로, 캡처에 서명 검증 여부를 표시하는 용도입니다. `--forward`에는 `https://` 주소도 쓸 수 있고, 로컬 서버가 자체 서명이나 mkcert 인증서를 쓰면 `--forward-ca dev-ca.pem`을 함께 지정합니다. 라우트, 메시지 형식, 실패 시 응답 코드는 [설계 문서](docs/design.md#5-tunnel-protocol)에 정리되어 있습니다.
+웹훅은 프로바이더가 보낸 바이트와 헤더 그대로 로컬 앱에 전달됩니다. `--provider`를 생략하면 서명 헤더로 프로바이더를 감지하고, 서명이 없거나 알 수 없는 요청도 HTTP 메서드·경로와 함께 `unknown`으로 기록합니다. 릴레이는 로컬 앱의 응답 코드를 프로바이더에 그대로 돌려주고, CLI는 전달 내역·응답 코드·지연 시간을 `hookloom.db`에 기록합니다. `--secret`은 선택 사항으로, 캡처에 서명 검증 여부를 표시하는 용도입니다. `--forward`에는 `https://` 주소도 쓸 수 있고, 로컬 서버가 자체 서명이나 mkcert 인증서를 쓰면 `--forward-ca dev-ca.pem`을 함께 지정합니다. 라우트, 메시지 형식, 실패 시 응답 코드는 [설계 문서](docs/design.md#5-tunnel-protocol)에 정리되어 있습니다.
 
 릴레이·CLI·HMAC 검증 타깃 전체 경로를 로컬 workerd에서 확인하려면 `mise run e2e:tunnel`을 실행합니다.
+
+## 프로바이더 이벤트 체인 오프라인 시뮬레이션
+
+프로바이더 계정 없이 실제와 같은 서명된 이벤트 체인을 핸들러로 보냅니다.
+
+```sh
+cargo run -p hookloom -- simulate stripe subscription-lifecycle \
+  --target http://localhost:3000/webhooks/stripe --secret whsec_dev
+cargo run -p hookloom -- simulate --list
+```
+
+한 체인의 이벤트들은 같은 고객·구독·주문·이슈 ID를 공유하고, 프로바이더 고유 메타데이터 헤더를 달며, 현재 시각까지 1초 간격 타임스탬프로 원본 바이트에 서명됩니다. 시나리오는 Stripe(`subscription-lifecycle`, `payment-failure`), Paddle, GitHub(`pull-request-lifecycle`), Standard Webhooks, Clerk(`user-lifecycle`), Linear(`issue-lifecycle`), Shopify(`order-lifecycle`), ElevenLabs(`post-call`, `call-failure`)를 제공합니다. 2xx가 아닌 응답이 하나라도 있으면 종료 코드 `3`으로 끝납니다. `--dry-run`은 서명된 요청을 출력만 하고, `--seed`와 `--at`으로 바이트를 재현할 수 있으며, `--db hookloom.db`로 기록하면 `chaos run`으로 다시 재전송할 수 있습니다. 자세한 내용은 [설계 문서](docs/design.md#7-offline-provider-simulation)에 있습니다.
 
 ## 캡처를 chaos 조건으로 재전송하기
 
@@ -63,7 +75,7 @@ cargo run -p hookloom -- chaos run --db hookloom.db \
   --mode duplicate-storm --copies 32 --secret whsec_...
 ```
 
-캡처한 바이트를 그대로 두고 `--secret`으로 현재 시각 서명을 다시 만들어, 같은 이벤트의 사본들을 동시에 출발시킵니다. 이벤트별로 응답을 비교해서 5xx, 사본 간 응답 코드 차이, 응답 본문 차이(사본마다 새 주문 ID가 나오는 경우 등)가 있으면 발견 사항으로 보고하고 종료 코드 `3`으로 끝납니다. 다른 모드로 `out-of-order`, `expired-timestamp`(15분 지난 서명을 받아들이면 실패), `latency-jitter`가 있고, `--json`은 전체 보고서를 출력합니다. 모드, 발견 사항, 종료 코드는 [설계 문서](docs/design.md#6-chaos-replay-executor)에 정리되어 있습니다.
+캡처한 바이트를 그대로 두고 `--secret`으로 현재 시각 서명을 다시 만들어, 같은 이벤트의 사본들을 동시에 출발시킵니다. 이벤트별로 응답을 비교해서 5xx, 사본 간 응답 코드 차이, 응답 본문 차이(사본마다 새 주문 ID가 나오는 경우 등)가 있으면 발견 사항으로 보고하고 종료 코드 `3`으로 끝납니다. 재전송은 캡처된 HTTP 메서드를 유지하고, `--target`에 오리진만 주면(`http://localhost:3000`) 원래 전달된 경로로 보냅니다. 다른 모드로 `out-of-order`, `expired-timestamp`(15분 지난 서명을 받아들이면 실패), `latency-jitter`가 있고, `--json`은 전체 보고서를 출력합니다. 모드, 발견 사항, 종료 코드는 [설계 문서](docs/design.md#6-chaos-replay-executor)에 정리되어 있습니다.
 
 콘솔(`pnpm dev:console`)은 `hookloom listen` 또는 `hookloom connect`가 띄우는 `http://127.0.0.1:4242/api/captures`를 같은 출처 프록시로 읽습니다. 다른 주소는 `HOOKLOOM_API`로 지정하고, CLI가 실행 중이 아니면 데모 데이터를 보여줍니다.
 

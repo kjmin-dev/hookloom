@@ -15,6 +15,8 @@ function demo(
     eventName,
     verified,
     receivedAtMs,
+    method: 'POST',
+    path: `/webhooks/${provider}`,
     targetStatus: verified ? 200 : 400,
     durationMs,
     headers: { 'content-type': 'application/json' },

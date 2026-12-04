@@ -18,7 +18,7 @@
 ## 3. Architecture
 
 ```
-External Webhook Sender (Stripe / Paddle / GitHub)
+External Webhook Sender (Stripe / Paddle / GitHub / Clerk / Linear / Shopify / ElevenLabs)
         │ HTTPS POST /ingest/:endpointId (exact bytes)
         ▼
 Self-Hosted Cloudflare Worker + Durable Object (apps/relay-worker)
@@ -32,12 +32,18 @@ Local `hookloom` Daemon (Rust + SQLite WAL CaptureStore)
 
 ## 4. Supported signature schemes
 
-| Provider                 | Header(s)                                                        | Signed message                                | Replay window                     |
-| ------------------------ | ---------------------------------------------------------------- | --------------------------------------------- | --------------------------------- |
-| Stripe                   | `Stripe-Signature: t=<sec>,v1=<hex>`                             | `<sec>.<raw_body>`                            | Enforced (`±tolerance_sec`)       |
-| Paddle                   | `Paddle-Signature: ts=<sec>;h1=<hex>`                            | `<sec>:<raw_body>`                            | Enforced (`±tolerance_sec`)       |
-| GitHub                   | `X-Hub-Signature-256: sha256=<hex>`                              | `<raw_body>`                                  | N/A (header carries no timestamp) |
-| Standard Webhooks / Svix | `webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<b64>` | `<id>.<sec>.<raw_body>` (`whsec_` base64 key) | Enforced (`±tolerance_sec`)       |
+| Provider          | Header(s)                                                                                         | Signed message                                   | Replay window                                                                             |
+| ----------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| Stripe            | `Stripe-Signature: t=<sec>,v1=<hex>[,v1=<hex>]`                                                   | `<sec>.<raw_body>`; any `v1` may match (rolling) | Enforced (`±tolerance_sec`)                                                               |
+| Paddle            | `Paddle-Signature: ts=<sec>;h1=<hex>`                                                             | `<sec>:<raw_body>`                               | Enforced (`±tolerance_sec`)                                                               |
+| GitHub            | `X-Hub-Signature-256: sha256=<hex>`                                                               | `<raw_body>`                                     | None (no timestamp is signed)                                                             |
+| Standard Webhooks | `webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<b64>`                                  | `<id>.<sec>.<raw_body>` (`whsec_` base64 key)    | Enforced (`±tolerance_sec`)                                                               |
+| Clerk (Svix)      | `svix-id`, `svix-timestamp`, `svix-signature: v1,<b64>` (white-labeled `webhook-*` also accepted) | `<id>.<sec>.<raw_body>` (`whsec_` base64 key)    | Enforced (`±tolerance_sec`)                                                               |
+| Linear            | `Linear-Signature: <hex>`                                                                         | `<raw_body>`                                     | Enforced on the signed body field `webhookTimestamp` (ms); `Linear-Timestamp` is unsigned |
+| Shopify           | `X-Shopify-Hmac-Sha256: <base64>`                                                                 | `<raw_body>`                                     | None; dedupe on `X-Shopify-Webhook-Id`                                                    |
+| ElevenLabs        | `ElevenLabs-Signature: t=<sec>,v0=<hex>`                                                          | `<sec>.<raw_body>`                               | Enforced (`±tolerance_sec`)                                                               |
+
+Every digest is compared with `constant_time_eq`. Linear is the one scheme whose timestamp lives inside the signed body: `verify_webhook` checks the HMAC over the raw bytes first and only then parses the body to read `webhookTimestamp`, so an unauthenticated body is never interpreted. `hookloom listen` and `hookloom connect` detect the scheme from the signature header when `--provider` is omitted, and record deliveries with no recognized header as provider `unknown` (`null` in the capture API) together with their method and path.
 
 ## 5. Tunnel protocol
 
@@ -86,13 +92,36 @@ The relay fans each delivery out to every attached CLI and answers with the firs
 Every mode also fails on transport errors (unreachable or `--timeout-sec` exceeded) and when every copy of a capture is rejected with 4xx, which means the handler logic never ran (usually a wrong `--secret`), so a misconfigured run cannot pass.
 
 - **Raw bytes, fresh signatures.** The body is always the captured bytes. With `--secret` (or `HOOKLOOM_WEBHOOK_SECRET`) the provider's signature headers are replaced by a signature over those exact bytes at the current (or rewound) timestamp; a Standard Webhooks `webhook-id` is kept so duplicates stay recognizable. Without a secret the captured headers go out unchanged and a verifying target rejects them once they leave its replay window.
+- **Route and method.** Each replay uses the captured HTTP method. A `--target` that is only an origin (`http://localhost:3000`) sends every replay to the path the capture was originally delivered to; a target with a path overrides it.
+- **Per-provider re-dating.** Re-signing rewrites only what the provider signs. Linear's timestamp is inside the signed body, so only the digits of `"webhookTimestamp"` are spliced (every other byte is kept) before the body is re-signed. GitHub and Shopify sign no timestamp, so `expired-timestamp` refuses them instead of reporting a false acceptance; their replays are caught only by delivery-ID dedupe, which `duplicate-storm` tests. Captures with provider `unknown` are always replayed verbatim and listed as such in the report.
 - **Barriers.** Every delivery of one `concurrent_group` sleeps until its scheduled offset, then waits on a shared barrier and is handed to the HTTP client as the last member arrives. The report records each dispatch instant, the largest skew inside a group, and the largest lateness against the schedule.
 - **Response diffing.** Copies of one capture are compared by status and by SHA-256 of the response body (`--status-only` skips bodies). An idempotent handler returns the same result for every copy; a handler that creates a row per copy returns a new ID each time and shows up as body divergence.
 - **Exit codes.** `0` no findings, `3` findings, `1` the run itself failed (missing capture, bad URL, unreadable CA), `2` usage error. `--json` prints the full report on stdout and the summary on stderr.
 
 `crates/hookloom-cli/tests/chaos_cli.rs` runs the real binary against a SQLite-backed reference handler: a naive handler (32 copies write 32 orders, body divergence), a check-then-insert handler (31 of 32 copies hit the `UNIQUE` index, 500), an order-dependent handler (500 when the invoice precedes its customer), a handler that skips the timestamp check (accepted expired signature), and an idempotent upsert that passes.
 
-## 7. Measurement gates
+## 7. Offline provider simulation
+
+`hookloom simulate <provider> <scenario> --target <url> --secret <dev secret>` sends a provider's realistic event chain in order, signed over the exact bytes, without any network access beyond the target. `hookloom simulate --list` prints the catalog:
+
+| Provider            | Scenarios                                                                                                                                                                                 |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stripe`            | `subscription-lifecycle` (customer → checkout → subscription → invoice created / finalized / paid → subscription active), `payment-failure` (two failed renewals → `past_due` → canceled) |
+| `paddle`            | `subscription-lifecycle` (customer → transaction created / paid / completed → subscription created / activated)                                                                           |
+| `github`            | `pull-request-lifecycle` (opened → synchronize → review approved → closed merged → push to `main`)                                                                                        |
+| `standard_webhooks` | `subscription-lifecycle`                                                                                                                                                                  |
+| `clerk`             | `user-lifecycle` (user created → session created → user updated → session ended → user deleted)                                                                                           |
+| `linear`            | `issue-lifecycle` (Issue create → In Progress → Comment create → Done, with `updatedFrom`)                                                                                                |
+| `shopify`           | `order-lifecycle` (`orders/create` → `orders/paid` → `fulfillments/create` → `orders/fulfilled`; the last two share one `X-Shopify-Event-Id`)                                             |
+| `elevenlabs`        | `post-call` (`post_call_transcription` → `post_call_audio`), `call-failure` (`call_initiation_failure`)                                                                                   |
+
+- **Consistent chains.** One chain shares its customer, subscription, order and issue IDs across events, and each delivery carries the provider's metadata headers (`X-GitHub-Event`, `X-GitHub-Delivery`, `Linear-Event`, `Linear-Delivery`, `X-Shopify-Topic`, …). Stripe bodies are pretty-printed as Stripe sends them; the others are compact JSON in the provider's field order.
+- **Deterministic.** IDs come from a SplitMix64 generator seeded by `--seed`, the provider and the scenario. Events are dated one second apart with the last at `--at` (default: now), so a chain sent right away never carries a future timestamp, and `--at` with a fixed seed reproduces identical bytes and signatures.
+- **Delivery.** Events go out one at a time, each after the previous response (plus `--delay-ms`). The run exits `0` when every delivery got a 2xx and `3` otherwise. `--dry-run` prints the signed headers and bodies as JSON without sending, `--json` prints the delivery report, and `--db` records each delivery as a verified capture so `hookloom chaos run` can replay the chain.
+
+`crates/hookloom-cli/tests/simulate_cli.rs` runs every scenario through the real binary against a handler that verifies each provider's signature with a 60 s window and checks that it received exactly the dry-run bytes in order, then feeds a recorded Stripe chain into `chaos run`.
+
+## 8. Measurement gates
 
 | Gate                                        | Workload                                     | Target                             | Status                                                                                                                                |
 | ------------------------------------------- | -------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |

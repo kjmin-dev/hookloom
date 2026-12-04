@@ -1,6 +1,7 @@
 mod api;
 mod chaos;
 mod outbound;
+mod simulate;
 mod tunnel;
 
 use std::collections::BTreeMap;
@@ -60,6 +61,51 @@ enum Command {
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
+    /// Fire a signed, realistic provider event chain at a handler, in order and offline.
+    ///
+    /// Exits 0 when every delivery got a 2xx and 3 otherwise. `--list` shows the scenarios.
+    Simulate {
+        /// stripe, paddle, github, standard_webhooks, clerk, linear, shopify or elevenlabs.
+        #[arg(required_unless_present = "list")]
+        provider: Option<String>,
+        /// Scenario name, e.g. `subscription-lifecycle`.
+        #[arg(required_unless_present = "list")]
+        scenario: Option<String>,
+        /// List every provider scenario and exit.
+        #[arg(long)]
+        list: bool,
+        /// Handler URL, e.g. `http://localhost:3000/webhooks/stripe`.
+        #[arg(long, required_unless_present_any = ["list", "dry_run"])]
+        target: Option<String>,
+        /// Dev signing secret the handler verifies with (`whsec_` base64 for clerk and
+        /// standard_webhooks).
+        #[arg(long, env = "HOOKLOOM_WEBHOOK_SECRET", hide_env_values = true)]
+        secret: Option<String>,
+        /// Seed for the generated IDs.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Date the last event at this Unix time instead of now, for reproducible bodies.
+        #[arg(long)]
+        at: Option<i64>,
+        /// Pause between deliveries.
+        #[arg(long, default_value_t = 0)]
+        delay_ms: u64,
+        /// Print the signed deliveries as JSON without sending them.
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the delivery report as JSON on stdout (the summary goes to stderr).
+        #[arg(long)]
+        json: bool,
+        /// Record every delivery in this capture vault, ready for `chaos run`.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// PEM file with extra CA certificates to trust for an `https://` target.
+        #[arg(long)]
+        ca: Option<PathBuf>,
+        /// Per-request timeout in seconds.
+        #[arg(long, default_value_t = 10)]
+        timeout_sec: u64,
+    },
     /// Seed a SQLite capture vault with signed demo webhook deliveries.
     Seed { db: PathBuf },
     /// Listen as a local HTTP webhook wiretap verifying signatures and storing raw bytes.
@@ -68,9 +114,15 @@ enum Command {
         db: PathBuf,
         #[arg(long, default_value = "127.0.0.1:4242")]
         listen: SocketAddr,
-        #[arg(long, default_value = "stripe")]
-        provider: String,
-        #[arg(long, default_value = "whsec_local_dev")]
+        /// Signature scheme to verify; detected from each delivery's headers when omitted.
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(
+            long,
+            env = "HOOKLOOM_WEBHOOK_SECRET",
+            hide_env_values = true,
+            default_value = "whsec_local_dev"
+        )]
         secret: String,
     },
     /// Attach to a self-hosted relay and forward its webhooks, byte-for-byte, to a local URL.
@@ -324,6 +376,76 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 return Ok(ExitCode::from(chaos::EXIT_FINDINGS));
             }
         }
+        Command::Simulate {
+            provider,
+            scenario,
+            list,
+            target,
+            secret,
+            seed,
+            at,
+            delay_ms,
+            dry_run,
+            json,
+            db,
+            ca,
+            timeout_sec,
+        } => {
+            if list {
+                print!("{}", simulate::render_catalog());
+                return Ok(ExitCode::SUCCESS);
+            }
+            let (Some(provider), Some(scenario)) = (provider, scenario) else {
+                return Err("simulate needs <PROVIDER> <SCENARIO> (see --list)".into());
+            };
+            let provider = parse_provider(&provider)?;
+            let secret = secret.filter(|s| !s.is_empty()).ok_or(
+                "simulate signs every delivery: pass --secret or set HOOKLOOM_WEBHOOK_SECRET",
+            )?;
+            let events = hookloom_core::simulate::build_scenario(
+                provider,
+                &scenario,
+                seed,
+                at.unwrap_or_else(unix_now_sec),
+            )?;
+            let chain = simulate::sign_chain(provider, &secret, &events)?;
+            if dry_run {
+                println!("{}", serde_json::to_string_pretty(&chain)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            let target = outbound::parse_target_url(target.as_deref().unwrap_or_default())?;
+            let store = db
+                .map(|path| CaptureStore::open(&path).map(|s| Arc::new(Mutex::new(s))))
+                .transpose()?;
+            let client = outbound::build_client(ca.as_deref())?;
+            let deliveries = simulate::deliver_chain(
+                &client,
+                &target,
+                provider,
+                &chain,
+                Duration::from_millis(delay_ms),
+                Duration::from_secs(timeout_sec.max(1)),
+                store.as_ref(),
+            )
+            .await;
+            let report = simulate::SimulateReport {
+                provider,
+                scenario,
+                seed,
+                target: target.to_string(),
+                deliveries,
+            };
+            let summary = simulate::render_report(&report);
+            if json {
+                eprint!("{summary}");
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{summary}");
+            }
+            if !report.passed() {
+                return Ok(ExitCode::from(simulate::EXIT_REJECTED));
+            }
+        }
         Command::Seed { db } => {
             let mut store = CaptureStore::open(&db)?;
             seed_captures(&mut store)?;
@@ -335,13 +457,13 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             provider,
             secret,
         } => {
-            let p = parse_provider(&provider)?;
+            let p = provider.as_deref().map(parse_provider).transpose()?;
             let store = Arc::new(Mutex::new(CaptureStore::open(&db)?));
             let secret = Arc::new(secret);
             let listener = TcpListener::bind(listen).await?;
             println!(
                 "hookloom wiretap listening on http://{listen} (provider={})",
-                p.as_str()
+                p.map_or("auto-detect", Provider::as_str)
             );
 
             loop {
@@ -451,7 +573,7 @@ async fn spawn_capture_api(addr: SocketAddr, store: Arc<Mutex<CaptureStore>>) {
 
 async fn handle_wiretap(
     req: Request<Incoming>,
-    provider: Provider,
+    provider: Option<Provider>,
     secret: &str,
     store: Arc<Mutex<CaptureStore>>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
@@ -465,6 +587,8 @@ async fn handle_wiretap(
 
     let started = Instant::now();
     let now_ms = unix_now_ms();
+    let method = req.method().as_str().to_owned();
+    let path = req.uri().path_and_query().map(ToString::to_string);
     let mut headers = BTreeMap::new();
     for (k, v) in req.headers() {
         if let Ok(val) = v.to_str() {
@@ -482,8 +606,10 @@ async fn handle_wiretap(
         }
     };
 
-    let verified =
-        verify_webhook(provider, secret, &headers, &raw_body, now_ms / 1_000, 300).is_ok();
+    let provider = provider.or_else(|| Provider::detect(&headers));
+    let verified = provider.is_some_and(|p| {
+        verify_webhook(p, secret, &headers, &raw_body, now_ms / 1_000, 300).is_ok()
+    });
     let delivery_id = new_delivery_id(now_ms);
     let status = if verified {
         StatusCode::OK
@@ -496,6 +622,8 @@ async fn handle_wiretap(
         provider,
         verified,
         received_at_ms: now_ms,
+        method,
+        path,
         target_status: Some(status.as_u16()),
         target_duration_ms: Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)),
         headers,
@@ -511,7 +639,11 @@ async fn handle_wiretap(
 
     Ok(json_reply(
         status,
-        &json!({ "deliveryId": delivery_id, "verified": verified }),
+        &json!({
+            "deliveryId": delivery_id,
+            "provider": provider.map(Provider::as_str),
+            "verified": verified,
+        }),
     ))
 }
 
@@ -527,9 +659,11 @@ fn seed_captures(store: &mut CaptureStore) -> Result<(), HookloomError> {
     )?;
     store.record(&CapturedDelivery {
         delivery_id: "del_demo_01".to_owned(),
-        provider: Provider::Stripe,
+        provider: Some(Provider::Stripe),
         verified: true,
         received_at_ms: 1_764_590_000_000,
+        method: "POST".to_owned(),
+        path: Some("/webhooks/stripe".to_owned()),
         target_status: Some(200),
         target_duration_ms: Some(24),
         headers,

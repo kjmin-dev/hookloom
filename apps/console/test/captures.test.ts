@@ -41,7 +41,15 @@ const apiResponse = {
   captures: [
     stripeRow,
     githubRow,
-    { delivery_id: 'del_bad', provider: 'mailgun', raw_body_base64: '', received_at_ms: 1 },
+    { provider: 'stripe', raw_body_base64: '', received_at_ms: 1 },
+    {
+      delivery_id: 'del_custom',
+      provider: null,
+      method: 'PUT',
+      path: '/hooks/custom?tenant=a',
+      raw_body_base64: b64('a=1'),
+      received_at_ms: 1,
+    },
     'garbage',
   ],
 };
@@ -49,8 +57,12 @@ const apiResponse = {
 describe('console capture feed', () => {
   it('parses /api/captures rows, keeping exact raw text and dropping malformed rows', () => {
     const captures = parseCapturesResponse(apiResponse);
-    expect(captures.map((c) => c.id)).toEqual(['del_2', 'del_1']);
-    const [stripe, github] = captures;
+    expect(captures.map((c) => c.id)).toEqual(['del_2', 'del_1', 'del_custom']);
+    const [stripe, github, custom] = captures;
+    expect(custom?.provider).toBe('unknown');
+    expect(custom?.eventName).toBe('unknown.unknown');
+    expect([custom?.method, custom?.path]).toEqual(['PUT', '/hooks/custom?tenant=a']);
+    expect([stripe?.method, stripe?.path]).toEqual(['POST', null]);
     expect(stripe?.rawBody).toBe(stripeRaw);
     expect(stripe?.payload).toEqual({ id: 'evt_1', type: 'invoice.paid', currency: '₩' });
     expect(stripe?.eventName).toBe('invoice.paid');
@@ -67,6 +79,15 @@ describe('console capture feed', () => {
     expect(deriveEventName('standard_webhooks', {}, { type: 'user.created' })).toBe('user.created');
     expect(deriveEventName('stripe', {}, null)).toBe('stripe.unknown');
     expect(deriveEventName('github', { 'x-github-event': 'push' }, {})).toBe('push');
+    expect(deriveEventName('clerk', {}, { type: 'user.created' })).toBe('user.created');
+    expect(deriveEventName('linear', {}, { type: 'Issue', action: 'update' })).toBe('Issue.update');
+    expect(deriveEventName('linear', { 'Linear-Event': 'Comment' }, {})).toBe('Comment');
+    expect(deriveEventName('shopify', { 'X-Shopify-Topic': 'orders/paid' }, {})).toBe(
+      'orders/paid',
+    );
+    expect(deriveEventName('elevenlabs', {}, { type: 'post_call_transcription' })).toBe(
+      'post_call_transcription',
+    );
   });
 
   it('picks the most frequent event for codegen and names the schema', () => {
@@ -100,6 +121,7 @@ describe('chaosRunCommand', () => {
   it('replays the selected capture with the slider copy count', () => {
     const command = chaosRunCommand('del_123_45_6', 12);
     expect(command).toContain('--delivery del_123_45_6');
+    expect(command).toContain('--target http://localhost:3000 ');
     expect(command).toContain('--mode duplicate-storm --copies 12');
     expect(command.split(' \\\n')).toHaveLength(5);
   });

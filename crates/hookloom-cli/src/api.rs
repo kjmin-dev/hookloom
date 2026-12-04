@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use hookloom_core::{CaptureStore, CapturedDelivery, TunnelEnvelope};
+use hookloom_core::{CaptureStore, CapturedDelivery, Provider, TunnelEnvelope};
 use http::{Request, StatusCode};
 use serde_json::{Value, json};
 
@@ -34,9 +34,11 @@ fn parse_limit(query: Option<&str>) -> u32 {
 pub fn capture_json(item: &CapturedDelivery) -> Value {
     json!({
         "delivery_id": item.delivery_id,
-        "provider": item.provider.as_str(),
+        "provider": item.provider.map(Provider::as_str),
         "verified": item.verified,
         "received_at_ms": item.received_at_ms,
+        "method": item.method,
+        "path": item.path,
         "target_status": item.target_status,
         "target_duration_ms": item.target_duration_ms,
         "headers": item.headers,
@@ -80,8 +82,6 @@ pub fn captures_response<B>(
 mod tests {
     use std::collections::BTreeMap;
 
-    use hookloom_core::Provider;
-
     use super::*;
 
     #[test]
@@ -108,9 +108,11 @@ mod tests {
             store
                 .record(&CapturedDelivery {
                     delivery_id: format!("del_{i}"),
-                    provider: Provider::Github,
+                    provider: (i != 1).then_some(Provider::Github),
                     verified: i == 0,
                     received_at_ms: 1_000 + i,
+                    method: "POST".to_owned(),
+                    path: Some(format!("/hooks/{i}")),
                     target_status: Some(200),
                     target_duration_ms: Some(5),
                     headers: BTreeMap::from([("x-github-event".to_owned(), "push".to_owned())]),
@@ -129,6 +131,10 @@ mod tests {
         let captures = body["captures"].as_array().expect("array");
         assert_eq!(captures.len(), 2);
         assert_eq!(captures[0]["delivery_id"], "del_2");
+        assert_eq!(captures[0]["provider"], "github");
+        assert_eq!(captures[0]["method"], "POST");
+        assert_eq!(captures[0]["path"], "/hooks/2");
+        assert_eq!(captures[1]["provider"], Value::Null);
         assert_eq!(
             captures[0]["raw_body_base64"],
             TunnelEnvelope::encode_body(b"{ \"spaced\" : 1 }")

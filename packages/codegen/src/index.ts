@@ -168,7 +168,16 @@ export function inferZodSchemaSource(schemaName: string, samples: readonly unkno
 }
 
 export interface VitestSuiteOptions {
-  readonly provider: 'stripe' | 'paddle' | 'github' | 'standard_webhooks';
+  readonly provider:
+    | 'stripe'
+    | 'paddle'
+    | 'github'
+    | 'standard_webhooks'
+    | 'clerk'
+    | 'linear'
+    | 'shopify'
+    | 'elevenlabs'
+    | 'unknown';
   readonly eventName: string;
   readonly sampleRawBody: string;
 }
