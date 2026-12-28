@@ -36,13 +36,19 @@ inputs:
     description: Event fields to set, one [EVENT:]PATH=VALUE per line, e.g. checkout.session.completed:data.object.client_reference_id=user_1.
     default: ''
   skip:
-    description: Checks to leave out, one per line (duplicate-storm, out-of-order, expired-timestamp, tampered-body, missing-signature).
+    description: Checks to leave out, one per line (duplicate-storm, twin-events, out-of-order, expired-timestamp, tampered-body, missing-signature).
     default: ''
   assert:
     description: Shell command to run after the checks while the server is up. A non-zero exit fails the build.
     default: ''
+  state:
+    description: Shell command that prints what your handler stored, one fact per line. Every way of delivering the events must leave the same lines.
+    default: ''
+  crash-points:
+    description: Also kill the server at this many points while it handles each event, start it again, and redeliver. Needs state.
+    default: '0'
   settle:
-    description: Shell command that exits 0 once your background jobs are done. Repeated until then, before assert runs.
+    description: Shell command that exits 0 once your background jobs are done. Repeated until then, before state and assert run.
     default: ''
   copies:
     description: Concurrent copies of each event in the duplicate storm.
@@ -98,6 +104,8 @@ runs:
         GATE_SET: ${{ inputs.set }}
         GATE_SKIP: ${{ inputs.skip }}
         GATE_ASSERT: ${{ inputs.assert }}
+        GATE_STATE: ${{ inputs.state }}
+        GATE_CRASH_POINTS: ${{ inputs.crash-points }}
         GATE_SETTLE: ${{ inputs.settle }}
         GATE_COPIES: ${{ inputs.copies }}
         GATE_SEED: ${{ inputs.seed }}

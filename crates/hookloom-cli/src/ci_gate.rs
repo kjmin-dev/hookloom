@@ -2,6 +2,8 @@
 //! route, and fails when the route is not idempotent, depends on event order, or accepts a forged
 //! signature.
 
+mod state;
+
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -21,6 +23,7 @@ use crate::chaos::{
 };
 use crate::outbound::{self, Exchange, HttpClient};
 use crate::server_process::{ServerError, ServerProcess, accepts_connections, shell};
+use state::Slots;
 
 /// Exit code when the server misbehaved (same meaning as `chaos run` and `simulate`).
 pub const EXIT_FINDINGS: u8 = 3;
@@ -31,7 +34,8 @@ const TEST_SECRET: &str = "whsec_aG9va2xvb20tY2ktZ2F0ZS10ZXN0LXNlY3JldCE=";
 const SHARED_SECRET_ENV: &str = "HOOKLOOM_WEBHOOK_SECRET";
 /// Far outside every provider's replay window.
 const EXPIRED_BY_SEC: u64 = 900;
-const ASSERT_TIMEOUT: Duration = Duration::from_secs(120);
+/// For one run of the `--assert` or `--state` command.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const SETTLE_POLL: Duration = Duration::from_millis(200);
 const SERVER_LOG_LINES: usize = 40;
 
@@ -40,7 +44,9 @@ const SERVER_LOG_LINES: usize = 40;
 pub enum SkippableCheck {
     /// Concurrent copies of each event must get one and the same answer.
     DuplicateStorm,
-    /// A reversed or shuffled chain must not crash the handler.
+    /// Stripe may send two events with different IDs for one change; they must take effect once.
+    TwinEvents,
+    /// A reversed or shuffled chain must not crash the handler, or leave it in another state.
     OutOfOrder,
     /// A correctly signed but 15-minute-old delivery must be rejected.
     ExpiredTimestamp,
@@ -70,6 +76,10 @@ pub struct GateConfig {
     pub skip: Vec<SkippableCheck>,
     pub assert: Option<String>,
     pub settle: Option<Settle>,
+    /// Prints what the handler stored, one fact per line.
+    pub state: Option<String>,
+    /// How many times to crash the server while it handles each event.
+    pub crash_points: u32,
     pub compare_bodies: bool,
     pub ready_timeout: Duration,
     pub timeout: Duration,
@@ -160,6 +170,8 @@ pub enum GateError {
         command: String,
         source: std::io::Error,
     },
+    #[error("the --state command failed: {0}")]
+    State(String),
     #[error("interrupted")]
     Interrupted,
 }
@@ -251,6 +263,30 @@ struct Gate<'a> {
     scenarios: Vec<String>,
     /// Differs between runs, so a database that survives them has never seen these events.
     run_id: u64,
+    /// One date for all chains, so that they differ in nothing but their IDs.
+    end_sec: i64,
+    /// What the server sees, for the user's commands.
+    env: &'a [(String, String)],
+    /// From the baseline, one per chain.
+    references: Vec<Reference>,
+}
+
+/// How the handler left things after it got a chain once, in order.
+struct Reference {
+    slots: Slots,
+    /// The chain it was measured with.
+    events: Vec<CapturedDelivery>,
+    /// Response time per event.
+    durations: Vec<Duration>,
+    lines: Vec<String>,
+}
+
+/// A chain that was delivered in some other way than in the baseline.
+struct Delivered {
+    how: String,
+    chain: Chain,
+    /// IDs of second events, each with the ID of the first.
+    twins: Vec<(String, String)>,
 }
 
 impl Gate<'_> {
@@ -262,7 +298,7 @@ impl Gate<'_> {
         });
         let options = ScenarioOptions {
             seed: id_seed,
-            end_sec: unix_now_ms() / 1_000,
+            end_sec: self.end_sec,
             stripe: self.config.stripe.clone(),
             overrides: self.config.overrides.clone(),
         };
@@ -349,16 +385,109 @@ impl Gate<'_> {
         .await)
     }
 
+    /// What the `--state` command prints once background work is done, or why it never was.
+    async fn read_state(&self, command: &str) -> Result<Result<String, GateFinding>, GateError> {
+        if let Some(settle) = &self.config.settle
+            && let Some(finding) = wait_until_settled(settle, self.env).await?
+        {
+            return Ok(Err(finding));
+        }
+        match run_command(command, self.env, COMMAND_TIMEOUT).await? {
+            Some(output) if output.status.success() => {
+                Ok(Ok(String::from_utf8_lossy(&output.stdout).into_owned()))
+            }
+            Some(output) => Err(GateError::State(describe_failure(&output))),
+            None => Err(GateError::State(format!(
+                "no result after {} s",
+                COMMAND_TIMEOUT.as_secs()
+            ))),
+        }
+    }
+
+    /// Finds chains that left the handler in another state than the baseline did. `delivered` has
+    /// the chains in the order of [`Self::chains`], possibly several times over.
+    async fn compare_state(&self, delivered: &[Delivered]) -> Result<Vec<GateFinding>, GateError> {
+        let Some(command) = &self.config.state else {
+            return Ok(Vec::new());
+        };
+        let output = match self.read_state(command).await? {
+            Ok(output) => output,
+            Err(finding) => return Ok(vec![finding]),
+        };
+        Ok(delivered
+            .iter()
+            .zip(self.references.iter().cycle())
+            .filter_map(|(run, reference)| {
+                let values = reference.slots.values(&run.chain.events);
+                let lines = state::lines_about(&output, &values, &run.twins);
+                let difference = state::difference(&reference.lines, &lines)?;
+                Some(GateFinding {
+                    kind: "state_divergence",
+                    event: run.chain.scenario.clone(),
+                    detail: format!(
+                        "{} left another state than one delivery in order (- expected, + found):\n      {}",
+                        run.how,
+                        difference.replace('\n', "\n      ")
+                    ),
+                })
+            })
+            .collect())
+    }
+
+    /// Keeps the state after the baseline for the other checks. A chain that left no trace there
+    /// was probably ignored, and comparing nothing with nothing would always succeed.
+    async fn take_references(
+        &mut self,
+        delivered: Vec<(Chain, Vec<Duration>)>,
+    ) -> Result<(Vec<GateFinding>, Vec<GateFinding>), GateError> {
+        let output = match &self.config.state {
+            Some(command) => match self.read_state(command).await? {
+                Ok(output) => Some(output),
+                Err(finding) => return Ok((vec![finding], Vec::new())),
+            },
+            None => None,
+        };
+        let probes = self.chains("probe")?;
+        let mut untraced = Vec::new();
+        for ((chain, durations), probe) in delivered.into_iter().zip(probes) {
+            let slots = Slots::find(&chain.events, &probe.events);
+            let lines = output.as_ref().map_or_else(Vec::new, |output| {
+                state::lines_about(output, &slots.values(&chain.events), &[])
+            });
+            if output.is_some() && lines.is_empty() {
+                untraced.push(GateFinding {
+                    kind: "state_unobserved",
+                    event: chain.scenario,
+                    detail: "--state printed no line with an ID of these events, so the handler ignored them or the command leaves them out".to_owned(),
+                });
+            }
+            self.references.push(Reference {
+                slots,
+                events: chain.events,
+                durations,
+                lines,
+            });
+        }
+        Ok(if untraced.len() == self.references.len() {
+            (untraced, Vec::new())
+        } else {
+            (Vec::new(), untraced)
+        })
+    }
+
     /// Every other check is meaningless against a route that rejects valid events.
-    async fn baseline(&self) -> Result<CheckReport, GateError> {
+    async fn baseline(&mut self) -> Result<CheckReport, GateError> {
         let mut findings = Vec::new();
         let mut sent = 0;
         let mut statuses = Vec::new();
+        let mut delivered = Vec::new();
         for chain in self.chains("baseline")? {
+            let mut durations = Vec::new();
             for event in &chain.events {
                 let exchange = self.send(event, |_, _| {}).await?;
                 sent += 1;
                 statuses.push(exchange.status_code);
+                durations.push(Duration::from_micros(exchange.duration_us));
                 if exchange.error.is_some() || !is_success(exchange.status_code) {
                     findings.push(GateFinding {
                         kind: "not_accepted",
@@ -367,6 +496,7 @@ impl Gate<'_> {
                     });
                 }
             }
+            delivered.push((chain, durations));
         }
         let mut summary = format!("{sent} valid events in order");
         if findings.len() == sent {
@@ -387,7 +517,11 @@ impl Gate<'_> {
                 }
             }
         }
-        Ok(CheckReport::ran("baseline", summary, findings))
+        let mut warnings = Vec::new();
+        if findings.is_empty() {
+            (findings, warnings) = self.take_references(delivered).await?;
+        }
+        Ok(CheckReport::ran("baseline", summary, findings).with_warnings(warnings))
     }
 
     /// Storms one event at a time, in chain order, so that a crash is about duplicates and not
@@ -397,6 +531,7 @@ impl Gate<'_> {
         let mut findings = Vec::new();
         let mut warnings = Vec::new();
         let mut events = 0;
+        let mut delivered = Vec::new();
         for chain in self.chains("duplicate-storm")? {
             for event in &chain.events {
                 events += 1;
@@ -413,7 +548,12 @@ impl Gate<'_> {
                 }));
                 findings.extend(chaos_findings(report));
             }
+            delivered.push(Delivered::new(
+                "delivering every event several times at once",
+                chain,
+            ));
         }
+        findings.extend(self.compare_state(&delivered).await?);
         Ok(CheckReport::ran(
             "duplicate-storm",
             format!("{events} events, {copies} concurrent copies each"),
@@ -428,11 +568,11 @@ impl Gate<'_> {
         const CHECK: &str = "out-of-order";
         let mut findings = Vec::new();
         let mut events = 0;
+        let mut delivered = Vec::new();
         for chain in self.chains("out-of-order/reversed")? {
-            if chain.events.len() < 2 {
-                continue;
+            if chain.events.len() > 1 {
+                events += chain.events.len();
             }
-            events += chain.events.len();
             for event in chain.events.iter().rev() {
                 let exchange = self.send(event, |_, _| {}).await?;
                 let kind = if exchange.error.is_some() {
@@ -450,11 +590,11 @@ impl Gate<'_> {
                     detail: format!("in reverse order: {}", describe(&exchange)),
                 });
             }
+            delivered.push(Delivered::new("the reverse order", chain));
         }
         for chain in self.chains("out-of-order/shuffled")? {
-            let Some(seed) = reordering_seed(&chain, self.config.seed) else {
-                continue;
-            };
+            // A single event has no other order; it is delivered to keep the chains aligned.
+            let seed = reordering_seed(&chain, self.config.seed).unwrap_or_default();
             let report = self
                 .chaos(ChaosMode::OutOfOrderBurst, seed, &chain.events)
                 .await?;
@@ -462,6 +602,7 @@ impl Gate<'_> {
                 detail: format!("shuffled: {}", finding.detail),
                 ..finding
             }));
+            delivered.push(Delivered::new("a shuffled order", chain));
         }
         if events == 0 {
             return Ok(CheckReport::skipped(
@@ -469,11 +610,154 @@ impl Gate<'_> {
                 "no scenario has two events to reorder",
             ));
         }
+        findings.extend(self.compare_state(&delivered).await?);
         Ok(CheckReport::ran(
             CHECK,
             format!("{events} events, reversed and then shuffled within their scenario"),
             findings,
         ))
+    }
+
+    /// "In some cases, two separate Event objects are generated and sent" (Stripe's webhook docs):
+    /// one change, two event IDs. Deduping on the event ID alone lets the second one through.
+    async fn twin_events(&self) -> Result<CheckReport, GateError> {
+        const CHECK: &str = "twin-events";
+        if self.config.provider != Provider::Stripe {
+            return Ok(CheckReport::skipped(CHECK, "only Stripe documents it"));
+        }
+        if self.config.state.is_none() {
+            return Ok(CheckReport::skipped(
+                CHECK,
+                "needs --state: the responses would not show it",
+            ));
+        }
+        let mut findings = Vec::new();
+        let mut events = 0;
+        let mut delivered = Vec::new();
+        let ids = self.chains("twin-events/ids")?;
+        for (chain, other) in self.chains(CHECK)?.into_iter().zip(ids) {
+            let mut twins = Vec::new();
+            for (event, other) in chain.events.iter().zip(&other.events) {
+                events += 1;
+                let (first, second) = (event_id(event), event_id(other));
+                let twin = CapturedDelivery {
+                    raw_body: String::from_utf8_lossy(&event.raw_body)
+                        .replace(&first, &second)
+                        .into_bytes(),
+                    ..event.clone()
+                };
+                for (event, which) in [(event, "the first"), (&twin, "the second")] {
+                    let exchange = self.send(event, |_, _| {}).await?;
+                    if exchange.error.is_some() || !is_success(exchange.status_code) {
+                        findings.push(GateFinding {
+                            kind: "not_accepted",
+                            event: event.delivery_id.clone(),
+                            detail: format!("{which} of two events got {}", describe(&exchange)),
+                        });
+                    }
+                }
+                twins.push((second, first));
+            }
+            delivered.push(Delivered {
+                how: "two events with different IDs per change".to_owned(),
+                chain,
+                twins,
+            });
+        }
+        findings.extend(self.compare_state(&delivered).await?);
+        Ok(CheckReport::ran(
+            CHECK,
+            format!("{events} events, each followed by another with a new event ID"),
+            findings,
+        ))
+    }
+
+    /// Kills the server while it handles an event, starts it again, and redelivers the event as the
+    /// provider would. A handler that marks an event as processed before it did the work loses it.
+    async fn crash_retry(&self, server: &mut ServerProcess) -> Result<CheckReport, GateError> {
+        const CHECK: &str = "crash-retry";
+        let points = self.config.crash_points;
+        let mut findings = Vec::new();
+        let mut delivered = Vec::new();
+        let (mut events, mut crashes) = (0, 0);
+        for point in 1..=points {
+            let chains = self.chains(&format!("{CHECK}/{point}"))?;
+            for (chain, reference) in chains.into_iter().zip(&self.references) {
+                for (event, usual) in chain.events.iter().zip(&reference.durations) {
+                    events += 1;
+                    let mut delivery = std::pin::pin!(self.send(event, |_, _| {}));
+                    tokio::select! {
+                        biased;
+                        exchange = &mut delivery => {
+                            // Too late to crash. The provider got its answer and moves on.
+                            exchange?;
+                            continue;
+                        }
+                        () = wait_precisely(*usual * point / (points + 1)) => server.kill()?,
+                    }
+                    let interrupted = delivery.await?;
+                    server
+                        .restart(&self.config.url, self.config.ready_timeout)
+                        .await?;
+                    if interrupted.error.is_none() && is_success(interrupted.status_code) {
+                        continue;
+                    }
+                    crashes += 1;
+                    if crashes == 1
+                        && let Some(finding) = self.check_persistence().await?
+                    {
+                        return Ok(CheckReport::ran(CHECK, "1 crash".to_owned(), vec![finding]));
+                    }
+                    let exchange = self.send(event, |_, _| {}).await?;
+                    if exchange.error.is_some() || !is_success(exchange.status_code) {
+                        findings.push(GateFinding {
+                            kind: "retry_rejected",
+                            event: event.delivery_id.clone(),
+                            detail: format!(
+                                "redelivered after a crash, it got {}",
+                                describe(&exchange)
+                            ),
+                        });
+                    }
+                }
+                delivered.push(Delivered::new(
+                    "a crash and a redelivery of each event",
+                    chain,
+                ));
+            }
+        }
+        if crashes == 0 {
+            return Ok(CheckReport::skipped(
+                CHECK,
+                "every event was answered before the server could be killed",
+            ));
+        }
+        findings.extend(self.compare_state(&delivered).await?);
+        Ok(CheckReport::ran(
+            CHECK,
+            format!("{crashes} of {events} deliveries cut off by a crash, then redelivered"),
+            findings,
+        ))
+    }
+
+    /// A server that keeps its data in memory loses it with every crash, whatever the handler does.
+    async fn check_persistence(&self) -> Result<Option<GateFinding>, GateError> {
+        let Some(command) = &self.config.state else {
+            return Ok(None);
+        };
+        let output = match self.read_state(command).await? {
+            Ok(output) => output,
+            Err(finding) => return Ok(Some(finding)),
+        };
+        let lost = self.references.iter().any(|reference| {
+            let values = reference.slots.values(&reference.events);
+            state::lines_about(&output, &values, &[]) != reference.lines
+        });
+        Ok(lost.then(|| GateFinding {
+            kind: "state_lost",
+            event: "server".to_owned(),
+            detail: "after a crash and a restart, the data from before is gone; use a database that outlives the server, and do not reset it on start".to_owned(),
+        }))
     }
 
     async fn expired_timestamp(&self) -> Result<CheckReport, GateError> {
@@ -543,6 +827,7 @@ impl Gate<'_> {
     async fn check(&self, check: SkippableCheck) -> Result<CheckReport, GateError> {
         match check {
             SkippableCheck::DuplicateStorm => self.duplicate_storm().await,
+            SkippableCheck::TwinEvents => self.twin_events().await,
             SkippableCheck::OutOfOrder => self.out_of_order().await,
             SkippableCheck::ExpiredTimestamp => self.expired_timestamp().await,
             SkippableCheck::TamperedBody => {
@@ -567,7 +852,7 @@ impl Gate<'_> {
         }
     }
 
-    async fn run(&self, server_env: &[(String, String)]) -> Result<Vec<CheckReport>, GateError> {
+    async fn run(&mut self, server: &mut ServerProcess) -> Result<Vec<CheckReport>, GateError> {
         let baseline = self.baseline().await?;
         let accepted = baseline.status == CheckStatus::Passed;
         let mut checks = vec![baseline];
@@ -579,6 +864,13 @@ impl Gate<'_> {
                 CheckReport::skipped(name, "--skip")
             } else {
                 self.check(*check).await?
+            });
+        }
+        if self.config.crash_points > 0 {
+            checks.push(if accepted {
+                self.crash_retry(server).await?
+            } else {
+                CheckReport::skipped("crash-retry", "the baseline failed")
             });
         }
         if !accepts_connections(&self.config.url).await {
@@ -594,7 +886,7 @@ impl Gate<'_> {
         }
         if let Some(command) = &self.config.assert {
             checks.push(if accepted {
-                run_assertion(command, self.config.settle.as_ref(), server_env).await?
+                run_assertion(command, self.config.settle.as_ref(), self.env).await?
             } else {
                 CheckReport::skipped("assert", "the baseline failed")
             });
@@ -603,9 +895,42 @@ impl Gate<'_> {
     }
 }
 
+impl Delivered {
+    fn new(how: impl Into<String>, chain: Chain) -> Self {
+        Self {
+            how: how.into(),
+            chain,
+            twins: Vec::new(),
+        }
+    }
+}
+
+/// The ID a Stripe event carries in its body.
+fn event_id(event: &CapturedDelivery) -> String {
+    serde_json::from_slice::<serde_json::Value>(&event.raw_body)
+        .ok()
+        .and_then(|body| body["id"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Waits with microsecond precision. Handlers take a few milliseconds, and the runtime's timer
+/// counts in whole ones.
+async fn wait_precisely(delay: Duration) {
+    const SPIN: Duration = Duration::from_millis(2);
+    let until = std::time::Instant::now() + delay;
+    tokio::time::sleep(delay.saturating_sub(SPIN)).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        while std::time::Instant::now() < until {
+            std::hint::spin_loop();
+        }
+    })
+    .await;
+}
+
 fn check_name(check: SkippableCheck) -> &'static str {
     match check {
         SkippableCheck::DuplicateStorm => "duplicate-storm",
+        SkippableCheck::TwinEvents => "twin-events",
         SkippableCheck::OutOfOrder => "out-of-order",
         SkippableCheck::ExpiredTimestamp => "expired-timestamp",
         SkippableCheck::TamperedBody => "tampered-body",
@@ -732,10 +1057,10 @@ async fn run_assertion(
     {
         return Ok(CheckReport::ran("assert", summary, vec![finding]));
     }
-    let failure = match run_command(command, server_env, ASSERT_TIMEOUT).await? {
+    let failure = match run_command(command, server_env, COMMAND_TIMEOUT).await? {
         Some(output) if output.status.success() => None,
         Some(output) => Some(describe_failure(&output)),
-        None => Some(format!("no result after {} s", ASSERT_TIMEOUT.as_secs())),
+        None => Some(format!("no result after {} s", COMMAND_TIMEOUT.as_secs())),
     };
     let findings = failure
         .map(|detail| GateFinding {
@@ -780,11 +1105,21 @@ pub async fn run_gate(client: &HttpClient, config: &GateConfig) -> Result<GateRe
     } else {
         config.scenarios.clone()
     };
-    let gate = Gate {
+    let mut env = vec![(
+        SHARED_SECRET_ENV.to_owned(),
+        config.secret.value().to_owned(),
+    )];
+    for name in &config.secret_env {
+        env.push((name.clone(), config.secret.value().to_owned()));
+    }
+    let mut gate = Gate {
         config,
         client,
         scenarios,
         run_id: unix_now_ms() as u64,
+        end_sec: unix_now_ms() / 1_000,
+        env: &env,
+        references: Vec::new(),
     };
     // Reject a bad scenario, override or secret before starting anything.
     let chains = gate.chains("baseline")?;
@@ -794,20 +1129,13 @@ pub async fn run_gate(client: &HttpClient, config: &GateConfig) -> Result<GateRe
         return Err(GateError::AddressInUse(config.url.to_string()));
     }
 
-    let mut env = vec![(
-        SHARED_SECRET_ENV.to_owned(),
-        config.secret.value().to_owned(),
-    )];
-    for name in &config.secret_env {
-        env.push((name.clone(), config.secret.value().to_owned()));
-    }
     eprintln!("hookloom: starting `{}`", config.command);
     let mut server = ServerProcess::spawn(&config.command, &env)?;
     let outcome = tokio::select! {
         outcome = async {
             server.wait_ready(&config.url, config.ready_timeout).await?;
             eprintln!("hookloom: server is up, running checks");
-            gate.run(&env).await
+            gate.run(&mut server).await
         } => outcome,
         () = interrupted() => Err(GateError::Interrupted),
     };
@@ -853,7 +1181,7 @@ fn render_server_log(lines: &[String]) -> String {
     out
 }
 
-pub fn render_report(report: &GateReport, asserted: bool) -> String {
+pub fn render_report(report: &GateReport, data_checked: bool) -> String {
     /// Enough to see the pattern; `--json` has all of them.
     const SHOWN: usize = 5;
     let mut out = String::new();
@@ -908,9 +1236,9 @@ pub fn render_report(report: &GateReport, asserted: bool) -> String {
         let _ = writeln!(out, "FAIL: {failed} check(s) failed");
     } else {
         let _ = writeln!(out, "PASS");
-        if !asserted {
+        if !data_checked {
             out.push_str(
-                "note: only responses were compared. Pass --assert <command> to also check your data for duplicate writes.\n",
+                "note: only responses were compared. Pass --state <command> to also compare what your handler stored.\n",
             );
         }
     }
@@ -943,6 +1271,8 @@ mod tests {
             skip: Vec::new(),
             assert: None,
             settle: None,
+            state: None,
+            crash_points: 0,
             compare_bodies: true,
             ready_timeout: Duration::from_secs(1),
             timeout: Duration::from_secs(1),
@@ -957,6 +1287,9 @@ mod tests {
             client: &client,
             scenarios: scenarios_for(provider).map(|s| s.name.to_owned()).collect(),
             run_id,
+            end_sec: 1_764_590_000,
+            env: &[],
+            references: Vec::new(),
         })
     }
 

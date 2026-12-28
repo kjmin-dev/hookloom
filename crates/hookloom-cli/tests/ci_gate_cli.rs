@@ -135,6 +135,9 @@ async fn handle(fixture: &str, state: &State, req: Request<Incoming>) -> Respons
     {
         return reply(StatusCode::INTERNAL_SERVER_ERROR, "no such user".to_owned());
     }
+    if fixture.starts_with("store") {
+        return handle_stored(fixture, state, &event).await;
+    }
     let create_order = || {
         let mut created = state.created.lock().expect("created");
         *created += 1;
@@ -212,6 +215,55 @@ async fn handle(fixture: &str, state: &State, req: Request<Incoming>) -> Respons
     }
 }
 
+/// Handlers that keep subscriptions and credits on disk, one file per fact, as a database would.
+async fn handle_stored(fixture: &str, state: &State, event: &Value) -> Response<Full<Bytes>> {
+    const ORDER: [&str; 4] = ["incomplete", "active", "past_due", "canceled"];
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let store = std::path::PathBuf::from(std::env::var("FIXTURE_STORE").expect("store"));
+    let object = &event["data"]["object"];
+    let (event_id, id) = (text(&event["id"]), text(&object["id"]));
+    let accepted = || reply(StatusCode::OK, "{\"received\":true}".to_owned());
+
+    if fixture == "store-marks-first" {
+        let seen = store.join(format!("seen-{event_id}"));
+        if std::fs::File::create_new(seen).is_err() {
+            return accepted();
+        }
+    }
+    tokio::time::sleep(SIDE_EFFECT).await;
+    let _writing = state.orders.lock().expect("one writer");
+    match text(&event["type"]).as_str() {
+        _ if fixture == "store-ignores" => {}
+        "invoice.paid" => {
+            let key = if fixture == "store-per-event" {
+                &event_id
+            } else {
+                &id
+            };
+            std::fs::write(
+                store.join(format!("credit-{key}")),
+                format!("credit {id}\n"),
+            )
+            .expect("credit");
+        }
+        kind if kind.starts_with("customer.subscription.") => {
+            let path = store.join(format!("sub-{id}"));
+            let rank = |line: &str| {
+                ORDER
+                    .iter()
+                    .position(|status| line.trim_end().ends_with(status))
+            };
+            let line = format!("sub {id} {}\n", text(&object["status"]));
+            let known = std::fs::read_to_string(&path).unwrap_or_default();
+            if fixture == "store-overwrites" || rank(&line) > rank(&known) {
+                std::fs::write(path, line).expect("subscription");
+            }
+        }
+        _ => {}
+    }
+    accepted()
+}
+
 /// Not a test: the server process that `--target` starts.
 #[test]
 #[ignore = "started by the gate as the server under test"]
@@ -227,6 +279,11 @@ fn fixture_server() {
     if fixture == "crashes" {
         eprintln!("Error: DATABASE_URL is not set");
         std::process::exit(9);
+    }
+    if fixture == "store-resets" {
+        let store = std::env::var("FIXTURE_STORE").expect("store");
+        std::fs::remove_dir_all(&store).expect("reset");
+        std::fs::create_dir(&store).expect("reset");
     }
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     runtime.block_on(async move {
@@ -251,13 +308,15 @@ fn fixture_server() {
 }
 
 /// A free port no other test in this process gets. It stays below the ephemeral range, from which
-/// the system could hand it to an outgoing connection before the server binds it.
+/// the system could hand it to an outgoing connection before the server binds it. Asks by
+/// connecting: a listener opened here could be inherited by a process that another test starts at
+/// the same moment (macOS cannot open one close-on-exec), and would then stay open.
 fn free_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let base = 20_000 + (std::process::id() % 100) as u16 * 100;
     loop {
         let port = base + NEXT.fetch_add(1, Ordering::Relaxed);
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        if !is_listening(port) {
             return port;
         }
     }
@@ -468,7 +527,7 @@ fn an_assertion_catches_duplicate_writes_that_responses_hide() {
 
     let blind = gate("silent-duplicates", &dir.path().join("a"), false);
     assert_eq!(blind.code, Some(0), "responses alone look idempotent");
-    assert!(blind.stderr.contains("--assert"), "{}", blind.stderr);
+    assert!(blind.stderr.contains("--state"), "{}", blind.stderr);
 
     let caught = gate("silent-duplicates", &dir.path().join("b"), true);
     assert_eq!(caught.code, Some(3), "{}", caught.stderr);
@@ -498,6 +557,101 @@ fn a_handler_that_reports_duplicates_passes_with_a_warning() {
         "{}",
         run.stderr
     );
+}
+
+/// Runs a fixture that stores its data, and compares that data after every check.
+fn run_stored(fixture: &str, extra: &[&str]) -> Run {
+    let store = tempfile::tempdir().expect("tempdir");
+    let port = free_port();
+    let mut gate = gate_command(&server_command(fixture, port), Provider::Stripe, port);
+    gate.env("FIXTURE_STORE", store.path())
+        .args([
+            "--state",
+            r#"cat "$FIXTURE_STORE"/[cs]*-*_* 2>/dev/null; true"#,
+        ])
+        .args(extra);
+    finish(gate)
+}
+
+/// Every one of these answers `{"received":true}` to everything.
+#[test]
+fn the_stored_state_shows_what_the_responses_hide() {
+    let cases: [(&str, &str, &str); 4] = [
+        (
+            "store-overwrites",
+            "out-of-order",
+            "+ sub <sub_1> incomplete",
+        ),
+        ("store-per-event", "twin-events", "+ credit <in_1>"),
+        ("store-marks-first", "crash-retry", "- credit <in_1>"),
+        ("store-ignores", "baseline", "no line with an ID"),
+    ];
+    let crash = [
+        "--scenario",
+        "subscription-lifecycle",
+        "--crash-points",
+        "2",
+    ];
+    let correct = std::thread::spawn(move || run_stored("store", &crash));
+    let runs: Vec<_> = cases
+        .into_iter()
+        .map(|case| (case, std::thread::spawn(move || run_stored(case.0, &crash))))
+        .collect();
+
+    let correct = correct.join().expect("gate thread");
+    assert_eq!(correct.code, Some(0), "{}", correct.stderr);
+    for check in [
+        "duplicate-storm",
+        "twin-events",
+        "out-of-order",
+        "crash-retry",
+    ] {
+        assert_eq!(correct.check(check)["status"], "passed", "{check}");
+    }
+    for ((fixture, check, evidence), run) in runs {
+        let run = run.join().expect("gate thread");
+        assert_eq!(run.code, Some(3), "{fixture}: {}", run.stderr);
+        assert_eq!(run.failed(), [check], "{fixture}: {}", run.stderr);
+        assert!(run.stderr.contains(evidence), "{fixture}: {}", run.stderr);
+    }
+
+    // Without --state nobody notices, and the report says what was not looked at.
+    let blind = run_fixture("reports-duplicates", &[]);
+    assert_eq!(blind.check("twin-events")["status"], "skipped");
+    assert!(blind.stderr.contains("Pass --state"), "{}", blind.stderr);
+}
+
+#[test]
+fn a_crash_needs_a_foreground_server_with_lasting_data() {
+    let one = [
+        "--scenario",
+        "subscription-lifecycle",
+        "--crash-points",
+        "1",
+    ];
+    let reset = run_stored("store-resets", &one);
+    assert_eq!(reset.code, Some(3), "{}", reset.stderr);
+    assert_eq!(reset.kinds("crash-retry"), BTreeSet::from(["state_lost"]));
+
+    let store = tempfile::tempdir().expect("tempdir");
+    let port = free_port();
+    let command = format!("({}) &", server_command("store", port));
+    let mut gate = gate_command(&command, Provider::Stripe, port);
+    gate.env("FIXTURE_STORE", store.path())
+        .args(["--state", r#"cat "$FIXTURE_STORE"/*"#])
+        .args(one);
+    let background = finish(gate);
+    assert_eq!(background.code, Some(1), "{}", background.stderr);
+    assert!(
+        background.stderr.contains("foreground"),
+        "{}",
+        background.stderr
+    );
+    assert!(!is_listening(port), "the background server was stopped too");
+
+    let broken = run_fixture("correct", &["--state", "echo no such table >&2; exit 1"]);
+    assert_eq!(broken.code, Some(1), "{}", broken.stderr);
+    assert!(broken.stderr.contains("no such table"), "{}", broken.stderr);
 }
 
 /// A worker that writes twice does so after the last response.
