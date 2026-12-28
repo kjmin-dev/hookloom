@@ -59,12 +59,19 @@ pub enum ServerError {
         "nothing accepted connections at {url} within {seconds} s; check --url, or raise --ready-timeout-sec"
     )]
     NotReady { url: String, seconds: u64 },
+    #[error(
+        "--crash-points kills the server and starts it again, but the command left it running in the background; pass a command that stays in the foreground"
+    )]
+    NotInForeground,
 }
 
 type Log = Arc<Mutex<VecDeque<String>>>;
 
 pub struct ServerProcess {
+    command: String,
+    env: Vec<(String, String)>,
     child: Child,
+    /// Of every process this server has been, across restarts.
     log: Log,
     /// Process group of everything the command started; `None` once it was stopped.
     group: Option<u32>,
@@ -72,29 +79,44 @@ pub struct ServerProcess {
 
 impl ServerProcess {
     pub fn spawn(command: &str, env: &[(String, String)]) -> Result<Self, ServerError> {
-        let mut shell = shell(command);
-        shell
-            .envs(env.iter().map(|(k, v)| (k, v)))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        // `npm start` runs the server as a grandchild. A group of its own lets us stop them all.
-        #[cfg(unix)]
-        shell.process_group(0);
-        let mut child = shell.spawn().map_err(|source| ServerError::Spawn {
-            command: command.to_owned(),
-            source,
-        })?;
         let log = Log::default();
-        if let Some(stdout) = child.stdout.take() {
-            collect_lines(stdout, Arc::clone(&log));
-        }
-        if let Some(stderr) = child.stderr.take() {
-            collect_lines(stderr, Arc::clone(&log));
-        }
+        let child = start(command, env, &log)?;
         let group = child.id();
-        Ok(Self { child, log, group })
+        Ok(Self {
+            command: command.to_owned(),
+            env: env.to_vec(),
+            child,
+            log,
+            group,
+        })
+    }
+
+    /// Ends the server at once, as a crash or the OOM killer would. Fails when there is no process
+    /// to kill: the command started the server in the background and is gone.
+    pub fn kill(&mut self) -> Result<(), ServerError> {
+        match self.group {
+            Some(group) if matches!(self.child.try_wait(), Ok(None)) => {
+                signal_group(group, GroupSignal::Kill);
+                Ok(())
+            }
+            _ => Err(ServerError::NotInForeground),
+        }
+    }
+
+    /// Starts a killed server again and waits until it accepts connections.
+    pub async fn restart(&mut self, url: &Uri, timeout: Duration) -> Result<(), ServerError> {
+        let _ = self.child.wait().await;
+        self.group = None;
+        let deadline = Instant::now() + STOP_GRACE;
+        while accepts_connections(url).await {
+            if Instant::now() >= deadline {
+                return Err(ServerError::NotInForeground);
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        self.child = start(&self.command, &self.env, &self.log)?;
+        self.group = self.child.id();
+        self.wait_ready(url, timeout).await
     }
 
     /// Waits until the URL accepts connections. A command that exits with success may have started
@@ -206,6 +228,30 @@ fn signal_group(group: u32, signal: GroupSignal) {
 #[cfg(not(unix))]
 fn group_exists(_group: u32) -> bool {
     false
+}
+
+fn start(command: &str, env: &[(String, String)], log: &Log) -> Result<Child, ServerError> {
+    let mut shell = shell(command);
+    shell
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // `npm start` runs the server as a grandchild. A group of its own lets us stop them all.
+    #[cfg(unix)]
+    shell.process_group(0);
+    let mut child = shell.spawn().map_err(|source| ServerError::Spawn {
+        command: command.to_owned(),
+        source,
+    })?;
+    if let Some(stdout) = child.stdout.take() {
+        collect_lines(stdout, Arc::clone(log));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        collect_lines(stderr, Arc::clone(log));
+    }
+    Ok(child)
 }
 
 fn collect_lines(stream: impl AsyncRead + Unpin + Send + 'static, log: Log) {

@@ -113,13 +113,26 @@ set: |
 fixtures: test/fixtures/refund.json
 ```
 
-두 번 기록하고도 `200`으로 답하는 핸들러는 응답만으로 찾을 수 없습니다. 데이터를 확인하는 명령을 함께 지정합니다.
+대부분의 핸들러는 무슨 일이 있어도 `{"received":true}`로 답합니다. 핸들러가 저장한 내용을 출력하는 명령을 지정하면 응답 대신 그 내용을 비교합니다. 중복, 순서 변경, 한 변경에 대한 이벤트 두 개, 크래시 모두 순서대로 한 번 전달했을 때와 같은 데이터를 남겨야 합니다.
 
 ```yaml
-assert: node scripts/no-duplicate-payments.mjs
+state: psql "$DATABASE_URL" -Atc "select id, status from subscriptions union all select invoice_id, amount::text from credits"
+# 이벤트를 처리하는 중에 서버를 죽이고, 다시 띄운 뒤 재전달합니다.
+crash-points: 3
 # 워커가 기록한다면, 작업이 끝났는지 확인하는 방법을 지정합니다.
 settle: test "$(redis-cli llen webhooks)" = 0
 ```
+
+늦게 도착한 이벤트가 이기는 핸들러는 이렇게 실패합니다.
+
+```
+FAIL  out-of-order       12 events, reversed and then shuffled within their scenario
+      [state_divergence] subscription-lifecycle: the reverse order left another state than one delivery in order (- expected, + found):
+          - <sub_1>|active
+          + <sub_1>|incomplete
+```
+
+직접 정한 규칙은 `assert`로 확인합니다. 데이터가 틀리면 실패하는 명령을 지정합니다.
 
 같은 검사를 어디서나 실행할 수 있습니다.
 

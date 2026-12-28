@@ -123,13 +123,26 @@ set: |
 fixtures: test/fixtures/refund.json
 ```
 
-Responses alone cannot show a handler that writes twice and still answers `200`. Give the gate a command that checks your data:
+Most handlers answer `{"received":true}` whatever happens. Give the gate a command that prints what yours stored, and it compares that instead: duplicates, reordering, two events for one change and crashes must all leave the same data as one delivery in order.
 
 ```yaml
-assert: node scripts/no-duplicate-payments.mjs
+state: psql "$DATABASE_URL" -Atc "select id, status from subscriptions union all select invoice_id, amount::text from credits"
+# Also kill the server while it handles an event, restart it, and redeliver.
+crash-points: 3
 # If a worker does the writing, say how to tell that it is done.
 settle: test "$(redis-cli llen webhooks)" = 0
 ```
+
+A handler that lets the last event to arrive win then fails like this:
+
+```
+FAIL  out-of-order       12 events, reversed and then shuffled within their scenario
+      [state_divergence] subscription-lifecycle: the reverse order left another state than one delivery in order (- expected, + found):
+          - <sub_1>|active
+          + <sub_1>|incomplete
+```
+
+For rules of your own, `assert` runs a command that fails when the data is wrong.
 
 The same check runs anywhere:
 

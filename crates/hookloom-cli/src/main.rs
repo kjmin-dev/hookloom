@@ -160,14 +160,24 @@ enum Command {
         /// Check to leave out (repeatable).
         #[arg(long, value_enum, value_name = "CHECK")]
         skip: Vec<ci_gate::SkippableCheck>,
+        /// Shell command that prints what your handler stored, one fact per line and in any order,
+        /// e.g. `psql "$DATABASE_URL" -Atc 'select id, status from subscriptions'`. Every way of
+        /// delivering the events must leave the same lines about them as delivering them once and
+        /// in order. Leave out row IDs and write times, which differ anyway.
+        #[arg(long, value_name = "COMMAND")]
+        state: Option<String>,
+        /// Also kill the server at this many points while it handles each event, start it again,
+        /// and redeliver the event. Restarts it up to once per point and event.
+        #[arg(long, value_name = "COUNT", default_value_t = 0, requires = "state", value_parser = clap::value_parser!(u32).range(0..=10))]
+        crash_points: u32,
         /// Shell command to run after the checks, while the server is still up. A non-zero exit
         /// fails the gate. Use it to look for duplicate rows, which responses cannot reveal.
         #[arg(long, value_name = "COMMAND")]
         assert: Option<String>,
         /// Shell command that exits 0 once your background jobs are done, e.g. when the queue is
-        /// empty and no worker is busy. It is repeated until then, before `--assert` runs. Without
-        /// it, an assertion runs before a worker had the chance to write anything twice.
-        #[arg(long, value_name = "COMMAND", requires = "assert")]
+        /// empty and no worker is busy. It is repeated until then, before `--state` or `--assert`
+        /// runs. Without it, they run before a worker had the chance to write anything twice.
+        #[arg(long, value_name = "COMMAND")]
         settle: Option<String>,
         /// Seconds to wait for `--settle` to succeed.
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
@@ -588,6 +598,8 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             copies,
             seed,
             skip,
+            state,
+            crash_points,
             assert,
             settle,
             settle_timeout_sec,
@@ -610,6 +622,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 secret_env.push(ci_gate::default_secret_env(provider));
             }
             data.check(provider, !scenarios.is_empty() || fixtures.is_empty())?;
+            if settle.is_some() && state.is_none() && assert.is_none() {
+                return Err("--settle is for --state and --assert; pass one of them".into());
+            }
             let config = ci_gate::GateConfig {
                 command: target,
                 url: outbound::parse_target_url(&url)?,
@@ -633,13 +648,16 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     command,
                     timeout: Duration::from_secs(settle_timeout_sec),
                 }),
+                state,
+                crash_points,
                 compare_bodies: !status_only,
                 ready_timeout: Duration::from_secs(ready_timeout_sec.max(1)),
                 timeout: Duration::from_secs(timeout_sec.max(1)),
             };
             let client = outbound::build_client(ca.as_deref())?;
             let report = ci_gate::run_gate(&client, &config).await?;
-            let summary = ci_gate::render_report(&report, config.assert.is_some());
+            let summary =
+                ci_gate::render_report(&report, config.state.is_some() || config.assert.is_some());
             if json {
                 eprint!("{summary}");
                 println!("{}", serde_json::to_string_pretty(&report)?);
