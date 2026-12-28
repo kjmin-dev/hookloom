@@ -77,6 +77,12 @@ jobs:
         with:
           command: node fixtures/ci-gate/handler.mjs
           provider: stripe
+          api-version: 2025-02-24.acacia
+          ids: price=price_ci
+          set: |
+            checkout.session.completed:data.object.client_reference_id=user_1
+            customer.subscription.*:data.object.metadata.userId=user_1
+          stripe-api: true
       - name: A handler that repeats side effects
         id: duplicates
         continue-on-error: true

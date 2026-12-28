@@ -16,7 +16,8 @@ use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::Value;
 use tokio::net::TcpListener;
 
@@ -86,6 +87,26 @@ async fn handle(receiver: Arc<Receiver>, req: Request<Incoming>) -> Response<Ful
             }
             Err(err) => reply(StatusCode::UNAUTHORIZED, err.to_string()),
         };
+    }
+    // Fetches the event's object from the Stripe API on this port, as an SDK would.
+    if let Some(port) = path.strip_prefix("/fetch/") {
+        let event: Value = serde_json::from_slice(&raw).expect("json");
+        let object = &event["data"]["object"];
+        let (kind, id) = (object["object"].as_str(), object["id"].as_str());
+        let collection = format!("{}s", kind.unwrap_or_default().replace('.', "/"));
+        let request = Request::get(format!(
+            "http://127.0.0.1:{port}/v1/{collection}/{}",
+            id.unwrap_or_default()
+        ))
+        .header("authorization", "Bearer sk_test_x")
+        .body(Full::<Bytes>::default())
+        .expect("request");
+        let client = Client::builder(TokioExecutor::new()).build_http();
+        let status = client
+            .request(request)
+            .await
+            .map_or(StatusCode::BAD_GATEWAY, |response| response.status());
+        return reply(status, String::new());
     }
     let event_id = serde_json::from_slice::<Value>(&raw)
         .ok()
@@ -417,4 +438,34 @@ async fn captured_events_replay_from_an_exported_fixture() {
 
     let both = send(&["payment-failure", "--fixture", &path]).await;
     assert_eq!(both.code, 2, "{}", both.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handler_can_fetch_the_simulated_objects() {
+    let (addr, _receiver) = spawn_receiver().await;
+    // Below the ephemeral range, and rarely the same in two runs.
+    let port = 30_000 + std::process::id() % 10_000;
+    let run = |provider: &str, scenario: &str, api: &str| {
+        hookloom(strings(&[
+            "simulate",
+            provider,
+            scenario,
+            "--secret",
+            DEV_SECRET,
+            "--target",
+            &format!("http://{addr}/fetch/{port}"),
+            api,
+        ]))
+    };
+    let api = format!("--stripe-api=127.0.0.1:{port}");
+    for scenario in ["subscription-lifecycle", "payment-failure"] {
+        let known = run("stripe", scenario, &api).await;
+        assert_eq!(known.code, 0, "{scenario}: {}", known.stderr);
+    }
+    let closed = run("stripe", "payment-failure", "--json").await;
+    assert_eq!(closed.code, 3, "the API is gone with the run");
+
+    let paddle = run("paddle", "subscription-lifecycle", &api).await;
+    assert_eq!(paddle.code, 1);
+    assert!(paddle.stderr.contains("Stripe only"), "{}", paddle.stderr);
 }

@@ -26,28 +26,106 @@ const DAY: i64 = 86_400;
 const PERIOD: i64 = 30 * DAY;
 const UNIT_AMOUNT: i64 = 4_900;
 
+/// An object as `GET /v1/…` returns it, and the fields it has only when they are expanded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiObject {
+    pub value: Value,
+    pub expandable: Map<String, Value>,
+}
+
+impl ApiObject {
+    fn new(value: Value, expandable: Value) -> Self {
+        Self {
+            value,
+            expandable: match expandable {
+                Value::Object(map) => map,
+                _ => Map::new(),
+            },
+        }
+    }
+}
+
+/// Everything the Stripe API knows about a chain once all its events have happened, including the
+/// objects that no event carries. `None` for an unknown scenario.
+pub(super) fn api_objects(
+    ids: &mut Ids,
+    scenario: &str,
+    options: &StripeOptions,
+    end_sec: i64,
+) -> Option<Vec<ApiObject>> {
+    let (chain, paid) = match scenario {
+        "subscription-lifecycle" => (lifecycle_chain(ids, options, end_sec), true),
+        "payment-failure" => (failure_chain(ids, options, end_sec), false),
+        _ => return None,
+    };
+    let invoice = if paid {
+        chain.invoice(&chain.paid_invoice())
+    } else {
+        chain.invoice(&chain.failed_invoice(2, None))
+    };
+    let subscription = if paid {
+        chain.subscription("active")
+    } else {
+        chain.canceled_subscription(end_sec)
+    };
+    let none = || json!({});
+    let payment = chain.invoice_payment(paid);
+    let payments = list(
+        &format!("/v1/invoice_payments?invoice={}", chain.invoice),
+        &payment,
+    );
+    let mut objects = vec![
+        ApiObject::new(chain.customer(), none()),
+        ApiObject::new(chain.product(), none()),
+        ApiObject::new(chain.price(), none()),
+        ApiObject::new(chain.payment_method(), none()),
+        ApiObject::new(chain.charge(paid), none()),
+        ApiObject::new(chain.payment_intent(paid), none()),
+        ApiObject::new(payment, none()),
+        ApiObject::new(invoice, json!({ "payments": payments })),
+        ApiObject::new(subscription["items"]["data"][0].clone(), none()),
+        ApiObject::new(subscription, none()),
+    ];
+    if paid {
+        let items = list(
+            &format!("/v1/checkout/sessions/{}/line_items", chain.checkout),
+            &chain.checkout_line_item(),
+        );
+        objects.push(ApiObject::new(
+            chain.checkout_session(),
+            json!({ "line_items": items }),
+        ));
+    }
+    for object in &mut objects {
+        object.value = in_stripe_order(object.value.take());
+    }
+    Some(objects)
+}
+
+fn lifecycle_chain<'a>(ids: &mut Ids, options: &'a StripeOptions, end_sec: i64) -> Chain<'a> {
+    let start = end_sec - 6;
+    Chain::new(ids, options, start, start)
+}
+
+fn failure_chain<'a>(ids: &mut Ids, options: &'a StripeOptions, end_sec: i64) -> Chain<'a> {
+    let start = end_sec - 4;
+    Chain::new(ids, options, start, start - PERIOD)
+}
+
 /// customer → checkout → subscription → invoice created / finalized / paid → subscription active.
 pub(super) fn subscription_lifecycle(
     ids: &mut Ids,
     options: &StripeOptions,
     end_sec: i64,
 ) -> Vec<Spec> {
-    let start = end_sec - 6;
-    let chain = Chain::new(ids, options, start, start);
+    let chain = lifecycle_chain(ids, options, end_sec);
     let draft = InvoiceState {
         status: "draft",
         ..InvoiceState::default()
     };
     let open = InvoiceState {
         status: "open",
-        finalized_at: Some(start + 4),
-        ..InvoiceState::default()
-    };
-    let paid = InvoiceState {
-        status: "paid",
-        attempt_count: 1,
-        finalized_at: Some(start + 4),
-        paid_at: Some(start + 5),
+        finalized_at: chain.paid_invoice().finalized_at,
         ..InvoiceState::default()
     };
     vec![
@@ -59,7 +137,7 @@ pub(super) fn subscription_lifecycle(
         ),
         chain.event("invoice.created", &chain.invoice(&draft)),
         chain.event("invoice.finalized", &chain.invoice(&open)),
-        chain.event("invoice.paid", &chain.invoice(&paid)),
+        chain.event("invoice.paid", &chain.invoice(&chain.paid_invoice())),
         chain.update(
             "customer.subscription.updated",
             &chain.subscription("active"),
@@ -70,36 +148,31 @@ pub(super) fn subscription_lifecycle(
 
 /// A renewal invoice fails twice; the subscription goes past due, then is canceled.
 pub(super) fn payment_failure(ids: &mut Ids, options: &StripeOptions, end_sec: i64) -> Vec<Spec> {
-    let start = end_sec - 4;
-    let chain = Chain::new(ids, options, start, start - PERIOD);
+    let chain = failure_chain(ids, options, end_sec);
     let draft = InvoiceState {
         status: "draft",
         ..InvoiceState::default()
     };
-    let failed = |attempt_count, next_payment_attempt| InvoiceState {
-        status: "open",
-        attempt_count,
-        next_payment_attempt,
-        finalized_at: Some(start + 1),
-        paid_at: None,
-    };
-    let mut canceled = chain.subscription("canceled");
-    canceled["canceled_at"] = json!(end_sec);
-    canceled["ended_at"] = json!(end_sec);
-    canceled["cancellation_details"]["reason"] = json!("payment_failed");
+    let retry_at = Some(chain.start + 3 * DAY);
     vec![
         chain.event("invoice.created", &chain.invoice(&draft)),
         chain.event(
             "invoice.payment_failed",
-            &chain.invoice(&failed(1, Some(start + 3 * DAY))),
+            &chain.invoice(&chain.failed_invoice(1, retry_at)),
         ),
         chain.update(
             "customer.subscription.updated",
             &chain.subscription("past_due"),
             json!({ "status": "active" }),
         ),
-        chain.event("invoice.payment_failed", &chain.invoice(&failed(2, None))),
-        chain.event("customer.subscription.deleted", &canceled),
+        chain.event(
+            "invoice.payment_failed",
+            &chain.invoice(&chain.failed_invoice(2, None)),
+        ),
+        chain.event(
+            "customer.subscription.deleted",
+            &chain.canceled_subscription(end_sec),
+        ),
     ]
 }
 
@@ -282,6 +355,9 @@ struct Chain<'a> {
     payment_intent: String,
     charge: String,
     checkout: String,
+    checkout_item: String,
+    payment_method: String,
+    invoice_payment: String,
 }
 
 impl<'a> Chain<'a> {
@@ -310,6 +386,9 @@ impl<'a> Chain<'a> {
             subscription_item: id(None, "si_", 14),
             line_item: id(None, "il_", 24),
             charge: id(None, "ch_", 24),
+            checkout_item: id(None, "li_", 24),
+            payment_method: id(None, "pm_", 24),
+            invoice_payment: id(None, "inpay_", 24),
             email: format!("jenny.rosen+{}@example.com", ids.digits(4)),
             invoice_number: format!(
                 "{}-0001",
@@ -870,6 +949,313 @@ impl<'a> Chain<'a> {
         if self.version.since(year, month, day) {
             merge(object, fields);
         }
+    }
+
+    fn paid_invoice(&self) -> InvoiceState {
+        InvoiceState {
+            status: "paid",
+            attempt_count: 1,
+            finalized_at: Some(self.start + 4),
+            paid_at: Some(self.start + 5),
+            ..InvoiceState::default()
+        }
+    }
+
+    fn failed_invoice(
+        &self,
+        attempt_count: u32,
+        next_payment_attempt: Option<i64>,
+    ) -> InvoiceState {
+        InvoiceState {
+            status: "open",
+            attempt_count,
+            next_payment_attempt,
+            finalized_at: Some(self.start + 1),
+            paid_at: None,
+        }
+    }
+
+    fn canceled_subscription(&self, at: i64) -> Value {
+        let mut subscription = self.subscription("canceled");
+        subscription["canceled_at"] = json!(at);
+        subscription["ended_at"] = json!(at);
+        subscription["cancellation_details"]["reason"] = json!("payment_failed");
+        subscription
+    }
+
+    fn product(&self) -> Value {
+        let created = self.subscribed_at - PERIOD;
+        let mut product = json!({
+            "id": self.product,
+            "object": "product",
+            "active": true,
+            "created": created,
+            "default_price": self.price,
+            "description": null,
+            "images": [],
+            "livemode": false,
+            "marketing_features": [],
+            "metadata": {},
+            "name": "Pro",
+            "package_dimensions": null,
+            "shippable": null,
+            "statement_descriptor": null,
+            "tax_code": null,
+            "type": "service",
+            "unit_label": null,
+            "updated": created,
+            "url": null,
+        });
+        self.add_since(ENDIVE, &mut product, json!({ "tax_details": null }));
+        product
+    }
+
+    fn billing_details(&self) -> Value {
+        let mut details = json!({
+            "address": {
+                "city": null, "country": "US", "line1": null, "line2": null,
+                "postal_code": "94107", "state": null,
+            },
+            "email": self.email,
+            "name": "Jenny Rosen",
+            "phone": null,
+        });
+        self.add_since(BASIL, &mut details, json!({ "tax_id": null }));
+        details
+    }
+
+    fn payment_method(&self) -> Value {
+        let mut method = json!({
+            "id": self.payment_method,
+            "object": "payment_method",
+            "allow_redisplay": "limited",
+            "billing_details": self.billing_details(),
+            "card": {
+                "brand": "visa",
+                "checks": {
+                    "address_line1_check": null,
+                    "address_postal_code_check": "pass",
+                    "cvc_check": "pass",
+                },
+                "country": "US",
+                "display_brand": "visa",
+                "exp_month": 12,
+                "exp_year": 2034,
+                "fingerprint": "Xt5EWLLDS7FJjR1c",
+                "funding": "credit",
+                "generated_from": null,
+                "last4": "4242",
+                "networks": { "available": ["visa"], "preferred": null },
+                "three_d_secure_usage": { "supported": true },
+                "wallet": null,
+            },
+            "created": self.subscribed_at,
+            "customer": self.customer,
+            "livemode": false,
+            "metadata": {},
+            "type": "card",
+        });
+        for (since, fields) in [
+            (
+                ACACIA,
+                json!({ "card": { "regulated_status": "unregulated" } }),
+            ),
+            ((2026, 2, 25), json!({ "customer_account": null })),
+        ] {
+            self.add_since(since, &mut method, fields);
+        }
+        method
+    }
+
+    fn payment_intent(&self, paid: bool) -> Value {
+        let mut intent = json!({
+            "id": self.payment_intent,
+            "object": "payment_intent",
+            "amount": UNIT_AMOUNT,
+            "amount_capturable": 0,
+            "amount_received": if paid { UNIT_AMOUNT } else { 0 },
+            "application": null,
+            "application_fee_amount": null,
+            "automatic_payment_methods": null,
+            "canceled_at": null,
+            "cancellation_reason": null,
+            "capture_method": "automatic",
+            "client_secret": format!("{}_secret_test", self.payment_intent),
+            "confirmation_method": "automatic",
+            "created": self.start,
+            "currency": "usd",
+            "customer": self.customer,
+            "description":
+                if self.is_renewal() { "Subscription update" } else { "Subscription creation" },
+            "last_payment_error": null,
+            "latest_charge": self.charge,
+            "livemode": false,
+            "metadata": {},
+            "next_action": null,
+            "on_behalf_of": null,
+            "payment_method": paid.then_some(&self.payment_method),
+            "payment_method_configuration_details": null,
+            "payment_method_options": {
+                "card": {
+                    "installments": null, "mandate_options": null, "network": null,
+                    "request_three_d_secure": "automatic",
+                },
+            },
+            "payment_method_types": ["card"],
+            "processing": null,
+            "receipt_email": null,
+            "review": null,
+            "setup_future_usage": "off_session",
+            "shipping": null,
+            "source": null,
+            "statement_descriptor": null,
+            "statement_descriptor_suffix": null,
+            "status": if paid { "succeeded" } else { "requires_payment_method" },
+            "transfer_data": null,
+            "transfer_group": null,
+        });
+        if !paid {
+            intent["last_payment_error"] = json!({
+                "charge": self.charge,
+                "code": "card_declined",
+                "decline_code": "insufficient_funds",
+                "doc_url": "https://stripe.com/docs/error-codes/card-declined",
+                "message": "Your card has insufficient funds.",
+                "type": "card_error",
+            });
+        }
+        if !self.version.is_basil() {
+            intent["invoice"] = json!(self.invoice);
+        }
+        for (since, fields) in [
+            (
+                (2025, 8, 27),
+                json!({ "excluded_payment_method_types": null }),
+            ),
+            ((2026, 2, 25), json!({ "customer_account": null })),
+            (
+                (2026, 8, 26),
+                json!({ "allowed_payment_method_types": null, "managed_payments": null }),
+            ),
+            (ENDIVE, json!({ "payment_record": null })),
+        ] {
+            self.add_since(since, &mut intent, fields);
+        }
+        intent
+    }
+
+    fn charge(&self, paid: bool) -> Value {
+        let mut outcome = if paid {
+            json!({
+                "network_status": "approved_by_network",
+                "reason": null,
+                "risk_level": "normal",
+                "seller_message": "Payment complete.",
+                "type": "authorized",
+            })
+        } else {
+            json!({
+                "network_status": "declined_by_network",
+                "reason": "insufficient_funds",
+                "risk_level": "normal",
+                "seller_message": "The bank returned the decline code `insufficient_funds`.",
+                "type": "issuer_declined",
+            })
+        };
+        self.add_since(
+            ACACIA,
+            &mut outcome,
+            json!({ "advice_code": null, "network_advice_code": null, "network_decline_code": null }),
+        );
+        let mut charge = json!({
+            "id": self.charge,
+            "object": "charge",
+            "amount": UNIT_AMOUNT,
+            "amount_captured": if paid { UNIT_AMOUNT } else { 0 },
+            "amount_refunded": 0,
+            "application": null,
+            "application_fee": null,
+            "application_fee_amount": null,
+            "balance_transaction": null,
+            "billing_details": self.billing_details(),
+            "calculated_statement_descriptor": "HOOKLOOM TEST",
+            "captured": paid,
+            "created": self.start,
+            "currency": "usd",
+            "customer": self.customer,
+            "description": null,
+            "disputed": false,
+            "failure_balance_transaction": null,
+            "failure_code": (!paid).then_some("card_declined"),
+            "failure_message": (!paid).then_some("Your card has insufficient funds."),
+            "fraud_details": {},
+            "livemode": false,
+            "metadata": {},
+            "on_behalf_of": null,
+            "outcome": outcome,
+            "paid": paid,
+            "payment_intent": self.payment_intent,
+            "payment_method": self.payment_method,
+            "payment_method_details": { "type": "card" },
+            "receipt_email": null,
+            "receipt_number": null,
+            "receipt_url": null,
+            "refunded": false,
+            "review": null,
+            "shipping": null,
+            "source": null,
+            "source_transfer": null,
+            "statement_descriptor": null,
+            "statement_descriptor_suffix": null,
+            "status": if paid { "succeeded" } else { "failed" },
+            "transfer_data": null,
+            "transfer_group": null,
+        });
+        if !self.version.is_basil() {
+            charge["invoice"] = json!(self.invoice);
+        }
+        charge
+    }
+
+    /// How an invoice refers to its payment since `2025-03-31.basil`.
+    fn invoice_payment(&self, paid: bool) -> Value {
+        json!({
+            "id": self.invoice_payment,
+            "object": "invoice_payment",
+            "amount_paid": paid.then_some(UNIT_AMOUNT),
+            "amount_requested": UNIT_AMOUNT,
+            "created": self.start,
+            "currency": "usd",
+            "invoice": self.invoice,
+            "is_default": true,
+            "livemode": false,
+            "payment": { "payment_intent": self.payment_intent, "type": "payment_intent" },
+            "status": if paid { "paid" } else { "open" },
+            "status_transitions": {
+                "canceled_at": null, "paid_at": paid.then_some(self.start + 5),
+            },
+        })
+    }
+
+    fn checkout_line_item(&self) -> Value {
+        let mut item = json!({
+            "id": self.checkout_item,
+            "object": "item",
+            "amount_discount": 0,
+            "amount_subtotal": UNIT_AMOUNT,
+            "amount_tax": 0,
+            "amount_total": UNIT_AMOUNT,
+            "currency": "usd",
+            "description": "Pro",
+            "price": self.price(),
+            "quantity": 1,
+        });
+        self.add_since(
+            (2026, 2, 25),
+            &mut item,
+            json!({ "adjustable_quantity": null, "metadata": {} }),
+        );
+        item
     }
 
     const fn is_renewal(&self) -> bool {

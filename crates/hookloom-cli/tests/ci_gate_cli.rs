@@ -21,7 +21,8 @@ use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::Value;
 use tokio::net::TcpListener;
 
@@ -215,6 +216,30 @@ async fn handle(fixture: &str, state: &State, req: Request<Incoming>) -> Respons
     }
 }
 
+/// `GET` from the Stripe API the gate names, as an SDK would.
+async fn fetch(path: &str) -> Result<Value, String> {
+    let base = std::env::var("STRIPE_API_BASE").map_err(|_| "no API base".to_owned())?;
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let request = Request::get(format!("{base}{path}"))
+        .header("authorization", "Bearer sk_test_x")
+        .body(Full::default())
+        .expect("request");
+    let response = client
+        .request(request)
+        .await
+        .map_err(|err| err.to_string())?;
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|err| err.to_string())?;
+    if status != StatusCode::OK {
+        return Err(format!("Stripe API: {status}"));
+    }
+    serde_json::from_slice(&body.to_bytes()).map_err(|err| err.to_string())
+}
+
 /// Handlers that keep subscriptions and credits on disk, one file per fact, as a database would.
 async fn handle_stored(fixture: &str, state: &State, event: &Value) -> Response<Full<Bytes>> {
     const ORDER: [&str; 4] = ["incomplete", "active", "past_due", "canceled"];
@@ -229,6 +254,20 @@ async fn handle_stored(fixture: &str, state: &State, event: &Value) -> Response<
         if std::fs::File::create_new(seen).is_err() {
             return accepted();
         }
+    }
+    // Trusts the API instead of the event, whose data may be out of date.
+    let mut object = object.clone();
+    if fixture.starts_with("store-fetches") && object["object"] == "subscription" {
+        if fixture == "store-fetches-late" {
+            let seen = store.join(format!("seen-{event_id}"));
+            if std::fs::File::create_new(seen).is_err() {
+                return accepted();
+            }
+        }
+        object = match fetch(&format!("/v1/subscriptions/{id}")).await {
+            Ok(object) => object,
+            Err(reason) => return reply(StatusCode::INTERNAL_SERVER_ERROR, reason),
+        };
     }
     tokio::time::sleep(SIDE_EFFECT).await;
     let _writing = state.orders.lock().expect("one writer");
@@ -255,7 +294,10 @@ async fn handle_stored(fixture: &str, state: &State, event: &Value) -> Response<
             };
             let line = format!("sub {id} {}\n", text(&object["status"]));
             let known = std::fs::read_to_string(&path).unwrap_or_default();
-            if fixture == "store-overwrites" || rank(&line) > rank(&known) {
+            if fixture == "store-overwrites"
+                || fixture.starts_with("store-fetches")
+                || rank(&line) > rank(&known)
+            {
                 std::fs::write(path, line).expect("subscription");
             }
         }
@@ -619,6 +661,60 @@ fn the_stored_state_shows_what_the_responses_hide() {
     let blind = run_fixture("reports-duplicates", &[]);
     assert_eq!(blind.check("twin-events")["status"], "skipped");
     assert!(blind.stderr.contains("Pass --state"), "{}", blind.stderr);
+}
+
+/// Fetching the current object makes the order of events irrelevant, but needs an API that knows
+/// the simulated ones.
+#[test]
+fn a_handler_that_fetches_from_stripe_is_tested_against_a_stand_in() {
+    let one = ["--scenario", "subscription-lifecycle"];
+    let without = std::thread::spawn(move || run_stored("store-fetches", &one));
+    let api = |fixture: &'static str| {
+        std::thread::spawn(move || {
+            run_stored(
+                fixture,
+                &[&one[..], &["--stripe-api", "--crash-points", "1"]].concat(),
+            )
+        })
+    };
+    let (correct, late) = (api("store-fetches"), api("store-fetches-late"));
+    let unused =
+        std::thread::spawn(move || run_stored("store", &[&one[..], &["--stripe-api"]].concat()));
+
+    let without = without.join().expect("gate thread");
+    assert_eq!(without.failed(), ["baseline"], "{}", without.stderr);
+    assert!(
+        without.stderr.contains("(--stripe-api)"),
+        "{}",
+        without.stderr
+    );
+
+    let correct = correct.join().expect("gate thread");
+    assert_eq!(correct.code, Some(0), "{}", correct.stderr);
+    for check in ["out-of-order", "twin-events", "api-outage", "stripe-api"] {
+        assert_eq!(correct.check(check)["status"], "passed", "{check}");
+    }
+    assert_eq!(
+        correct.check("stripe-api")["warnings"],
+        serde_json::json!([])
+    );
+
+    // Marks the event as processed, then asks Stripe. The retry is taken for a duplicate.
+    let late = late.join().expect("gate thread");
+    assert_eq!(late.code, Some(3), "{}", late.stderr);
+    assert_eq!(
+        late.kinds("api-outage"),
+        BTreeSet::from(["state_divergence"])
+    );
+
+    let unused = unused.join().expect("gate thread");
+    assert_eq!(unused.code, Some(0), "{}", unused.stderr);
+    assert_eq!(unused.check("api-outage")["status"], "skipped");
+    assert!(
+        unused.stderr.contains("never called it"),
+        "{}",
+        unused.stderr
+    );
 }
 
 #[test]

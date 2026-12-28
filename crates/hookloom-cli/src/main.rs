@@ -5,6 +5,7 @@ mod outbound;
 mod replay;
 mod server_process;
 mod simulate;
+mod stripe_api;
 mod tunnel;
 
 use std::collections::BTreeMap;
@@ -17,7 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use hookloom_core::simulate::{
-    ApiVersion, Override, PinnedId, ScenarioOptions, StripeOptions, build_scenario, check_overrides,
+    ApiVersion, Override, PinnedId, ScenarioOptions, StripeOptions, build_scenario,
+    check_overrides, stripe_api_objects,
 };
 use hookloom_core::{
     CaptureStore, CapturedDelivery, ChaosMode, HookloomError, Provider, build_chaos_schedule,
@@ -93,6 +95,10 @@ enum Command {
         /// standard_webhooks).
         #[arg(long, env = "HOOKLOOM_WEBHOOK_SECRET", hide_env_values = true)]
         secret: Option<String>,
+        /// Run a stand-in for the Stripe API that knows the simulated objects while the chain is
+        /// delivered, for a handler that fetches them. Point your app's Stripe SDK at it.
+        #[arg(long, value_name = "ADDR", num_args = 0..=1, require_equals = true, default_missing_value = "127.0.0.1:12111", conflicts_with = "dry_run")]
+        stripe_api: Option<SocketAddr>,
         /// Seed for the generated IDs.
         #[arg(long, default_value_t = 42)]
         seed: u64,
@@ -143,6 +149,14 @@ enum Command {
         fixtures: Vec<PathBuf>,
         #[command(flatten)]
         data: SimulatedDataArgs,
+        /// Run a stand-in for the Stripe API that knows the simulated objects, for a handler that
+        /// fetches them. Your server gets its address in `--stripe-api-env` and must pass it to the
+        /// Stripe SDK as the API base. Listens on a free loopback port unless ADDR is given.
+        #[arg(long, value_name = "ADDR", num_args = 0..=1, require_equals = true, default_missing_value = "127.0.0.1:0")]
+        stripe_api: Option<SocketAddr>,
+        /// Variable your server reads the address of the Stripe API from.
+        #[arg(long, value_name = "NAME", default_value = "STRIPE_API_BASE")]
+        stripe_api_env: String,
         /// Signing secret. Defaults to the value your server already has in `--secret-env`, or a
         /// built-in test secret.
         #[arg(long, env = "HOOKLOOM_WEBHOOK_SECRET", hide_env_values = true)]
@@ -510,6 +524,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             scenario,
             fixture,
             data,
+            stripe_api,
             list,
             target,
             secret,
@@ -528,10 +543,12 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             let provider = parse_provider(&provider.unwrap_or_default())?;
             data.check(provider, fixture.is_none())?;
+            check_stripe_api(stripe_api, provider)?;
             let secret = secret.filter(|s| !s.is_empty()).ok_or(
                 "simulate signs every delivery: pass --secret or set HOOKLOOM_WEBHOOK_SECRET",
             )?;
             let end_sec = at.unwrap_or_else(unix_now_sec);
+            let mut objects = Vec::new();
             let (scenario, events) = if let Some(path) = fixture {
                 let fixture = simulate::read_fixture(&path, provider)?;
                 let events = fixture.events(end_sec, &data.overrides)?;
@@ -545,6 +562,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     overrides: data.overrides.clone(),
                 };
                 let events = build_scenario(provider, &scenario, &options)?;
+                if stripe_api.is_some() {
+                    objects = stripe_api_objects(&scenario, &options)?;
+                }
                 (scenario, events)
             };
             check_overrides(&data.overrides, events.iter().map(|e| e.name.as_str()))?;
@@ -558,6 +578,17 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 .map(|path| CaptureStore::open(&path).map(|s| Arc::new(Mutex::new(s))))
                 .transpose()?;
             let client = outbound::build_client(ca.as_deref())?;
+            let api = match stripe_api {
+                Some(listen) => {
+                    let api = stripe_api::StripeApi::start(listen).await.map_err(|err| {
+                        format!("cannot run the Stripe API stand-in at {listen}: {err}")
+                    })?;
+                    api.add_chain(objects, events.iter().map(|event| event.body.as_slice()));
+                    eprintln!("hookloom: Stripe API stand-in at {}", api.base_url());
+                    Some(api)
+                }
+                None => None,
+            };
             let deliveries = simulate::deliver_chain(
                 &client,
                 &target,
@@ -568,6 +599,12 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 store.as_ref(),
             )
             .await;
+            for note in api
+                .iter()
+                .flat_map(|api| api.usage().notes().collect::<Vec<_>>())
+            {
+                eprintln!("hookloom: Stripe API: {note}");
+            }
             let report = simulate::SimulateReport {
                 provider,
                 scenario,
@@ -593,6 +630,8 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             scenarios,
             fixtures,
             data,
+            stripe_api,
+            stripe_api_env,
             secret,
             mut secret_env,
             copies,
@@ -622,6 +661,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 secret_env.push(ci_gate::default_secret_env(provider));
             }
             data.check(provider, !scenarios.is_empty() || fixtures.is_empty())?;
+            check_stripe_api(stripe_api, provider)?;
             if settle.is_some() && state.is_none() && assert.is_none() {
                 return Err("--settle is for --state and --assert; pass one of them".into());
             }
@@ -636,6 +676,10 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     .collect::<Result<_, _>>()?,
                 stripe: data.stripe(),
                 overrides: data.overrides,
+                stripe_api: stripe_api.map(|listen| ci_gate::StripeApiConfig {
+                    listen,
+                    env: stripe_api_env,
+                }),
                 secret: ci_gate::SecretSource::resolve(secret, &secret_env, |name| {
                     std::env::var(name).ok()
                 }),
@@ -768,6 +812,13 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn check_stripe_api(listen: Option<SocketAddr>, provider: Provider) -> Result<(), &'static str> {
+    if listen.is_some() && provider != Provider::Stripe {
+        return Err("--stripe-api applies to Stripe only");
+    }
+    Ok(())
 }
 
 /// The captures named by `deliveries`, or else the `count` most recent ones, oldest first.

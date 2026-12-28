@@ -85,7 +85,7 @@ cargo run -p hookloom -- simulate stripe subscription-lifecycle \
   --set checkout.session.completed:data.object.client_reference_id=user_1
 ```
 
-`--api-version` defaults to `2026-12-16.endive`. Use the version your SDK is pinned to: the Go and .NET SDKs reject events from another release train. For events the scenarios do not cover, send real ones with `--fixture events.json`, written by `stripe events list` or by `hookloom export` from your captures.
+`--api-version` defaults to `2026-12-16.endive`. Use the version your SDK is pinned to: the Go and .NET SDKs reject events from another release train. If your handler fetches objects from Stripe, add `--stripe-api` and point your SDK at `http://127.0.0.1:12111`. For events the scenarios do not cover, send real ones with `--fixture events.json`, written by `stripe events list` or by `hookloom export` from your captures.
 
 ## Replay captures under chaos
 
@@ -133,7 +133,20 @@ crash-points: 3
 settle: test "$(redis-cli llen webhooks)" = 0
 ```
 
-A handler that lets the last event to arrive win then fails like this:
+If your handler fetches objects from Stripe, let the gate run an API that knows the simulated ones, and pass its address (`STRIPE_API_BASE`) to your SDK:
+
+```yaml
+stripe-api: true
+```
+
+```js
+const api = process.env.STRIPE_API_BASE && new URL(process.env.STRIPE_API_BASE);
+const stripe = new Stripe(key, api ? { host: api.hostname, port: api.port, protocol: 'http' } : {});
+```
+
+It also fails this API during each event, to see whether a retry finishes the work.
+
+A handler that lets the last event to arrive win fails like this:
 
 ```
 FAIL  out-of-order       12 events, reversed and then shuffled within their scenario
