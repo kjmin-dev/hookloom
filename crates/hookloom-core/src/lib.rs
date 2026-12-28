@@ -1,3 +1,6 @@
+// `json!` recurses once per token, and a Stripe object has some seventy fields.
+#![recursion_limit = "512"]
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;

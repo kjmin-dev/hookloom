@@ -21,7 +21,19 @@ inputs:
     description: Signing secret. Defaults to the value already in secret-env, or a built-in test secret.
     default: ''
   scenarios:
-    description: Scenarios to fire, one per line. Defaults to every scenario of the provider.
+    description: Scenarios to fire, one per line. Defaults to every scenario of the provider, or to none with fixtures.
+    default: ''
+  fixtures:
+    description: JSON files of recorded Stripe events to fire, one per line, relative to working-directory.
+    default: ''
+  api-version:
+    description: Stripe API version to render events in, e.g. 2026-12-16.endive. Use the one your SDK is pinned to.
+    default: ''
+  ids:
+    description: Your own IDs for Stripe objects, one NAME=ID per line, e.g. price=price_1Abc.
+    default: ''
+  set:
+    description: Event fields to set, one [EVENT:]PATH=VALUE per line, e.g. checkout.session.completed:data.object.client_reference_id=user_1.
     default: ''
   skip:
     description: Checks to leave out, one per line (duplicate-storm, out-of-order, expired-timestamp, tampered-body, missing-signature).
@@ -77,6 +89,10 @@ runs:
         GATE_SECRET_ENV: ${{ inputs.secret-env }}
         GATE_SECRET: ${{ inputs.secret }}
         GATE_SCENARIOS: ${{ inputs.scenarios }}
+        GATE_FIXTURES: ${{ inputs.fixtures }}
+        GATE_API_VERSION: ${{ inputs.api-version }}
+        GATE_IDS: ${{ inputs.ids }}
+        GATE_SET: ${{ inputs.set }}
         GATE_SKIP: ${{ inputs.skip }}
         GATE_ASSERT: ${{ inputs.assert }}
         GATE_COPIES: ${{ inputs.copies }}

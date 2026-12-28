@@ -2,10 +2,11 @@
 //! [`hookloom_core::simulate`] with a local dev secret and delivers it, in order, to a handler.
 
 use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hookloom_core::simulate::{SCENARIOS, SimulatedEvent};
+use hookloom_core::simulate::{Fixture, SCENARIOS, SimulatedEvent};
 use hookloom_core::{CaptureStore, CapturedDelivery, HookloomError, Provider, new_delivery_id};
 use http::Uri;
 use serde::Serialize;
@@ -51,6 +52,40 @@ impl SimulateReport {
             .iter()
             .all(|d| d.error.is_none() && (200..300).contains(&d.status_code))
     }
+}
+
+/// Reads a `--fixture` file. It is named after the file, as a scenario is by its name.
+pub fn read_fixture(
+    path: &Path,
+    provider: Provider,
+) -> Result<Fixture, Box<dyn std::error::Error>> {
+    if provider != Provider::Stripe {
+        return Err(
+            "--fixture reads Stripe events; the other providers have scenarios only".into(),
+        );
+    }
+    let json = std::fs::read(path)
+        .map_err(|err| format!("cannot read fixture {}: {err}", path.display()))?;
+    let name = path
+        .file_stem()
+        .map_or_else(|| "fixture".into(), std::ffi::OsStr::to_string_lossy);
+    Ok(Fixture::parse(&name, &json)?)
+}
+
+/// The bodies of captured Stripe events, for `hookloom export`.
+pub fn export_events(captures: &[CapturedDelivery]) -> Result<Vec<serde_json::Value>, String> {
+    let events = captures
+        .iter()
+        .filter(|capture| capture.provider == Some(Provider::Stripe))
+        .map(|capture| {
+            serde_json::from_slice(&capture.raw_body)
+                .map_err(|err| format!("capture {} is not JSON: {err}", capture.delivery_id))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if events.is_empty() {
+        return Err("none of the selected captures is a Stripe event".to_owned());
+    }
+    Ok(events)
 }
 
 /// Signs every event of the chain over its exact body.
