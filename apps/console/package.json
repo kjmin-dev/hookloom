@@ -1,5 +1,5 @@
 {
-  "name": "@hookloom/console",
+  "name": "@webhook-testkit/console",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -10,8 +10,8 @@
     "typecheck": "tsrs --noEmit"
   },
   "dependencies": {
-    "@hookloom/codegen": "workspace:*",
     "@lumen-ticks/core": "catalog:",
+    "@webhook-testkit/codegen": "workspace:*",
     "react": "catalog:",
     "react-dom": "catalog:"
   },

@@ -1,6 +1,6 @@
 // End-to-end tunnel check on the real Workers runtime:
 // webhook sender -> relay Worker + Durable Object (`wrangler dev`, local workerd)
-//   -> `hookloom connect` (WebSocket) -> local target that verifies HMACs over the raw bytes.
+//   -> `webhook-testkit connect` (WebSocket) -> local target that verifies HMACs over the raw bytes.
 //
 // Usage: node scripts/e2e-tunnel.mjs   (builds the CLI first; needs `pnpm install` for wrangler)
 
@@ -19,7 +19,7 @@ const GITHUB_SECRET = 'gh_e2e_secret';
 const ENDPOINT = 'ep_e2e';
 
 const children = [];
-const workDir = mkdtempSync(join(tmpdir(), 'hookloom-e2e-'));
+const workDir = mkdtempSync(join(tmpdir(), 'webhook-testkit-e2e-'));
 let failures = 0;
 
 function check(name, ok, detail = '') {
@@ -124,9 +124,9 @@ function sign(cli, provider, secret, payload) {
 }
 
 async function main() {
-  console.log('building hookloom CLI…');
-  execFileSync('cargo', ['build', '-q', '-p', 'hookloom'], { cwd: root, stdio: 'inherit' });
-  const cli = join(root, 'target', 'debug', 'hookloom');
+  console.log('building webhook-testkit CLI…');
+  execFileSync('cargo', ['build', '-q', '-p', 'webhook-testkit'], { cwd: root, stdio: 'inherit' });
+  const cli = join(root, 'target', 'debug', 'webhook-testkit');
 
   const [relayPort, targetPort, apiPort, inspectorPort] = await Promise.all([
     freePort(),
@@ -153,7 +153,7 @@ async function main() {
       '--inspector-port',
       String(inspectorPort),
       '--var',
-      `HOOKLOOM_RELAY_TOKEN:${TOKEN}`,
+      `WEBHOOK_TESTKIT_RELAY_TOKEN:${TOKEN}`,
       '--persist-to',
       join(workDir, 'wrangler-state'),
       '--show-interactive-dev-session=false',
@@ -185,7 +185,7 @@ async function main() {
       join(workDir, 'bad.db'),
     ],
     {
-      env: { ...process.env, HOOKLOOM_RELAY_TOKEN: 'wrong-token' },
+      env: { ...process.env, WEBHOOK_TESTKIT_RELAY_TOKEN: 'wrong-token' },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   );
@@ -199,7 +199,7 @@ async function main() {
   );
 
   const tunnel = start(
-    'hookloom connect',
+    'webhook-testkit connect',
     cli,
     [
       'connect',
@@ -216,7 +216,7 @@ async function main() {
       '--api',
       `127.0.0.1:${apiPort}`,
     ],
-    { env: { ...process.env, HOOKLOOM_RELAY_TOKEN: TOKEN } },
+    { env: { ...process.env, WEBHOOK_TESTKIT_RELAY_TOKEN: TOKEN } },
   );
   await waitFor('tunnel up', async () => tunnel.output.includes('tunnel up'), 30_000);
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Turns the action's inputs into `hookloom ci-gate` arguments. Inputs arrive as environment
+# Turns the action's inputs into `webhook-testkit ci-gate` arguments. Inputs arrive as environment
 # variables, so nothing in them is evaluated here.
 set -euo pipefail
 
@@ -35,10 +35,10 @@ if [[ -n $GATE_STATE ]]; then args+=(--state "$GATE_STATE" --crash-points "$GATE
 if [[ -n $GATE_SETTLE ]]; then args+=(--settle "$GATE_SETTLE"); fi
 if [[ $GATE_STATUS_ONLY == true ]]; then args+=(--status-only); fi
 # Through the environment, because other processes can read arguments.
-if [[ -n $GATE_SECRET ]]; then export HOOKLOOM_WEBHOOK_SECRET="$GATE_SECRET"; fi
+if [[ -n $GATE_SECRET ]]; then export WEBHOOK_TESTKIT_SECRET="$GATE_SECRET"; fi
 unset GATE_SECRET
 
 code=0
-"$HOOKLOOM_ROOT/bin/hookloom" ci-gate "${args[@]}" || code=$?
+"$WEBHOOK_TESTKIT_ROOT/bin/webhook-testkit" ci-gate "${args[@]}" || code=$?
 echo "exit-code=$code" >>"$GITHUB_OUTPUT"
 exit "$code"

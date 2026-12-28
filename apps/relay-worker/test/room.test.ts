@@ -113,7 +113,7 @@ describe('TunnelRoom ingress', () => {
     room.handleMessage(cli, 'ep_stripe_dev', JSON.stringify(forwardAckFixture));
     const res = await pending;
     expect(res.status).toBe(200);
-    expect(res.headers.get('x-hookloom-delivery-id')).toBe('del_fixture_01');
+    expect(res.headers.get('x-webhook-testkit-delivery-id')).toBe('del_fixture_01');
     expect(await res.json()).toEqual({
       delivery_id: 'del_fixture_01',
       status_code: 200,

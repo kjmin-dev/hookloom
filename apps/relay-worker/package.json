@@ -1,5 +1,5 @@
 {
-  "name": "@hookloom/relay-worker",
+  "name": "@webhook-testkit/relay-worker",
   "version": "0.1.0",
   "private": true,
   "description": "Self-hosted Cloudflare Worker + Durable Object WebSocket webhook tunnel relay.",

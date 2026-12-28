@@ -1,4 +1,4 @@
-import { generateVitestIdempotencySuite, inferZodSchemaSource } from '@hookloom/codegen';
+import { generateVitestIdempotencySuite, inferZodSchemaSource } from '@webhook-testkit/codegen';
 import { createChart, type ChartApi, type SeriesApi } from '@lumen-ticks/core';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
@@ -13,7 +13,7 @@ import {
 import { DEMO_CAPTURES } from './demo.js';
 import { ReplayEditor } from './ReplayEditor.js';
 
-/** Served by `hookloom listen` / `hookloom connect`; the Vite dev server proxies it same-origin. */
+/** Served by `webhook-testkit listen` / `webhook-testkit connect`; the Vite dev server proxies it same-origin. */
 const CAPTURES_URL = '/api/captures?limit=200';
 const POLL_MS = 3_000;
 
@@ -165,7 +165,7 @@ export function App() {
       <header className="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-800 pb-4">
         <div>
           <p className="font-mono text-xs uppercase tracking-widest text-amber-400">
-            hookloom · raw-byte wiretap, edge DO relay &amp; chaos studio
+            webhook-testkit · raw-byte wiretap, edge DO relay &amp; chaos studio
           </p>
           <h1 className="text-2xl font-semibold tracking-tight">
             Webhook Capture Vault &amp; Schema Codegen
@@ -196,7 +196,7 @@ export function App() {
           `live · ${captures.length} capture${captures.length === 1 ? '' : 's'} from the local capture vault`}
         {feed.source === 'loading' && 'connecting to the local capture API…'}
         {feed.source === 'demo' &&
-          `demo data · no capture API (${feed.reason}). Run \`hookloom listen\` or \`hookloom connect\` (API on 127.0.0.1:4242, or set HOOKLOOM_API).`}
+          `demo data · no capture API (${feed.reason}). Run \`webhook-testkit listen\` or \`webhook-testkit connect\` (API on 127.0.0.1:4242, or set WEBHOOK_TESTKIT_API).`}
       </div>
 
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
@@ -278,7 +278,7 @@ export function App() {
         <section className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-medium text-zinc-300">
-              Live @hookloom/codegen Output
+              Live @webhook-testkit/codegen Output
               {focus && (
                 <span className="ml-2 font-mono text-xs text-zinc-500">
                   {focus.eventName} · {focusCaptures.length} sample

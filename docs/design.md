@@ -1,4 +1,4 @@
-# Hookloom wiretap, tunnel, and chaos engine design
+# Webhook Testkit wiretap, tunnel, and chaos engine design
 
 ## 1. Design verdicts
 
@@ -13,7 +13,7 @@
 
 1. **Byte-exact payload custody.** From edge ingress (`Uint8Array` -> `bodyBase64`) through SQLite `raw_body BLOB` to local replay, every byte received on the socket reaches the target handler unchanged.
 2. **Idempotency is tested under adversarial schedules, not happy paths.** Production webhook bugs happen when `subscription.updated` arrives 20 ms before `subscription.created`, or when a gateway timeout triggers 5 concurrent retries. `ChaosPlanner` turns those failure modes into deterministic, seeded replay plans.
-3. **Capture-to-test loop closure.** Inspecting a webhook in the console is half the job; `@hookloom/codegen` emits both the merged Zod validator and the Vitest idempotency test file in one step.
+3. **Capture-to-test loop closure.** Inspecting a webhook in the console is half the job; `@webhook-testkit/codegen` emits both the merged Zod validator and the Vitest idempotency test file in one step.
 
 ## 3. Architecture
 
@@ -24,11 +24,11 @@ External Webhook Sender (Stripe / Paddle / GitHub / Clerk / Linear / Shopify / E
 Self-Hosted Cloudflare Worker + Durable Object (apps/relay-worker)
         │ WebSocket TunnelEnvelope (body_base64 + headers)
         ▼
-Local `hookloom` Daemon (Rust + SQLite WAL CaptureStore)
+Local `webhook-testkit` Daemon (Rust + SQLite WAL CaptureStore)
         ├──▶ `connect --forward` / `listen --forward`: exact bytes to the Local App (:3000)
-        ├──▶ Constant-time HMAC & replay-window verifier (hookloom-core)
+        ├──▶ Constant-time HMAC & replay-window verifier (webhook-testkit-core)
         ├──▶ ChaosPlanner + `chaos run` executor (DuplicateStorm / OutOfOrder / ExpiredTimestamp / LatencyJitter) ──▶ Local App (:3000)
-        └──▶ Studio Console & @hookloom/codegen (Zod + Vitest suite)
+        └──▶ Studio Console & @webhook-testkit/codegen (Zod + Vitest suite)
 ```
 
 ## 4. Supported signature schemes
@@ -44,21 +44,21 @@ Local `hookloom` Daemon (Rust + SQLite WAL CaptureStore)
 | Shopify           | `X-Shopify-Hmac-Sha256: <base64>`                                                                 | `<raw_body>`                                     | None; dedupe on `X-Shopify-Webhook-Id`                                                    |
 | ElevenLabs        | `ElevenLabs-Signature: t=<sec>,v0=<hex>`                                                          | `<sec>.<raw_body>`                               | Enforced (`±tolerance_sec`)                                                               |
 
-Every digest is compared with `constant_time_eq`. Linear is the one scheme whose timestamp lives inside the signed body: `verify_webhook` checks the HMAC over the raw bytes first and only then parses the body to read `webhookTimestamp`, so an unauthenticated body is never interpreted. `hookloom listen` and `hookloom connect` detect the scheme from the signature header when `--provider` is omitted, and record deliveries with no recognized header as provider `unknown` (`null` in the capture API) together with their method and path.
+Every digest is compared with `constant_time_eq`. Linear is the one scheme whose timestamp lives inside the signed body: `verify_webhook` checks the HMAC over the raw bytes first and only then parses the body to read `webhookTimestamp`, so an unauthenticated body is never interpreted. `webhook-testkit listen` and `webhook-testkit connect` detect the scheme from the signature header when `--provider` is omitted, and record deliveries with no recognized header as provider `unknown` (`null` in the capture API) together with their method and path.
 
 ## 5. Tunnel protocol
 
 One Durable Object (`TunnelEndpointRoom`) per endpoint ID holds the attached CLIs as hibernatable WebSockets, so an idle tunnel costs no duration charges.
 
-| Route                      | Caller             | Auth                                                                                                                                                 |
-| -------------------------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /healthz`             | Anyone             | None                                                                                                                                                 |
-| `* /ingest/:endpointId`    | Webhook sender     | None. Senders sign their own payloads and the local app verifies them                                                                                |
-| `GET /connect/:endpointId` | `hookloom connect` | `Upgrade: websocket` plus `Authorization: Bearer <HOOKLOOM_RELAY_TOKEN>`, compared by SHA-256 digest; fails closed with 503 when the secret is unset |
+| Route                      | Caller                    | Auth                                                                                                                                                        |
+| -------------------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /healthz`             | Anyone                    | None                                                                                                                                                        |
+| `* /ingest/:endpointId`    | Webhook sender            | None. Senders sign their own payloads and the local app verifies them                                                                                       |
+| `GET /connect/:endpointId` | `webhook-testkit connect` | `Upgrade: websocket` plus `Authorization: Bearer <WEBHOOK_TESTKIT_RELAY_TOKEN>`, compared by SHA-256 digest; fails closed with 503 when the secret is unset |
 
 Endpoint IDs match `[A-Za-z0-9_-]{1,64}`.
 
-Wire envelopes are `hookloom_core::TunnelEnvelope` serialized by serde: an internally tagged object with snake_case `type` and field names. `fixtures/tunnel/*.json` pins the format, and both the Rust and TypeScript test suites check against it.
+Wire envelopes are `webhook_testkit_core::TunnelEnvelope` serialized by serde: an internally tagged object with snake_case `type` and field names. `fixtures/tunnel/*.json` pins the format, and both the Rust and TypeScript test suites check against it.
 
 | Envelope          | Direction   | Purpose                                                                        |
 | ----------------- | ----------- | ------------------------------------------------------------------------------ |
@@ -81,11 +81,11 @@ The relay fans each delivery out to every attached CLI and answers with the firs
 
 ### Without a relay
 
-`hookloom listen --forward <url>` does the same on one machine, for a sender that can already reach it (`stripe listen --forward-to localhost:4242/webhooks/stripe`, `hookloom simulate`, another local service). It forwards the exact bytes and headers with the same rules, and answers with the app's own status, content type and body plus `X-Hookloom-Delivery-Id`. An unreachable app gives `502`, one that takes longer than `--forward-timeout-sec` (25) gives `504`, and both deliveries are captured. A forward URL that is only an origin keeps the path of each delivery. The sender is answered before the capture is written, so that a WAL checkpoint never delays it. Deliveries whose signature does not verify are forwarded too, because rejecting them is the app's job. Without `--forward`, `listen` answers by itself: `200` for a verified delivery and `401` for any other.
+`webhook-testkit listen --forward <url>` does the same on one machine, for a sender that can already reach it (`stripe listen --forward-to localhost:4242/webhooks/stripe`, `webhook-testkit simulate`, another local service). It forwards the exact bytes and headers with the same rules, and answers with the app's own status, content type and body plus `X-Webhook-Testkit-Delivery-Id`. An unreachable app gives `502`, one that takes longer than `--forward-timeout-sec` (25) gives `504`, and both deliveries are captured. A forward URL that is only an origin keeps the path of each delivery. The sender is answered before the capture is written, so that a WAL checkpoint never delays it. Deliveries whose signature does not verify are forwarded too, because rejecting them is the app's job. Without `--forward`, `listen` answers by itself: `200` for a verified delivery and `401` for any other.
 
 ## 6. Chaos replay executor
 
-`hookloom chaos run --db hookloom.db --target <url>` replays captures from the vault (`--delivery <id>`, repeatable, or the most recent `--count`, oldest first) on a seeded `build_chaos_schedule` plan:
+`webhook-testkit chaos run --db webhook-testkit.db --target <url>` replays captures from the vault (`--delivery <id>`, repeatable, or the most recent `--count`, oldest first) on a seeded `build_chaos_schedule` plan:
 
 | `--mode`                    | Plan                                                            | Fails the run when                                  |
 | --------------------------- | --------------------------------------------------------------- | --------------------------------------------------- |
@@ -96,18 +96,18 @@ The relay fans each delivery out to every attached CLI and answers with the firs
 
 Every mode also fails on transport errors (unreachable or `--timeout-sec` exceeded) and when every copy of a capture is rejected with 4xx, which means the handler logic never ran (usually a wrong `--secret`), so a misconfigured run cannot pass.
 
-- **Raw bytes, fresh signatures.** The body is always the captured bytes. With `--secret` (or `HOOKLOOM_WEBHOOK_SECRET`) the provider's signature headers are replaced by a signature over those exact bytes at the current (or rewound) timestamp; a Standard Webhooks `webhook-id` is kept so duplicates stay recognizable. Without a secret the captured headers go out unchanged and a verifying target rejects them once they leave its replay window.
+- **Raw bytes, fresh signatures.** The body is always the captured bytes. With `--secret` (or `WEBHOOK_TESTKIT_SECRET`) the provider's signature headers are replaced by a signature over those exact bytes at the current (or rewound) timestamp; a Standard Webhooks `webhook-id` is kept so duplicates stay recognizable. Without a secret the captured headers go out unchanged and a verifying target rejects them once they leave its replay window.
 - **Route and method.** Each replay uses the captured HTTP method. A `--target` that is only an origin (`http://localhost:3000`) sends every replay to the path the capture was originally delivered to; a target with a path overrides it.
 - **Per-provider re-dating.** Re-signing rewrites only what the provider signs. Linear's timestamp is inside the signed body, so only the digits of `"webhookTimestamp"` are spliced (every other byte is kept) before the body is re-signed. GitHub and Shopify sign no timestamp, so `expired-timestamp` refuses them instead of reporting a false acceptance; their replays are caught only by delivery-ID dedupe, which `duplicate-storm` tests. Captures with provider `unknown` are always replayed verbatim and listed as such in the report.
 - **Barriers.** Every delivery of one `concurrent_group` sleeps until its scheduled offset, then waits on a shared barrier and is handed to the HTTP client as the last member arrives. The report records each dispatch instant, the largest skew inside a group, and the largest lateness against the schedule.
 - **Response diffing.** Copies of one capture are compared by status and by SHA-256 of the response body (`--status-only` skips bodies). A handler that creates a row per copy returns a new ID each time and shows up as body divergence. One pattern is only a warning: exactly one copy differs, at least two others agree with each other, and all are 2xx. That is a handler that recognizes duplicates and says so (`{"received":true}`, then `{"duplicate":true}`), and a sender reads nothing but the status. With `--copies 2` the two cases look the same, so any difference is a finding.
 - **Exit codes.** `0` no findings, `3` findings, `1` the run itself failed (missing capture, bad URL, unreadable CA), `2` usage error. `--json` prints the full report on stdout and the summary on stderr.
 
-`crates/hookloom-cli/tests/chaos_cli.rs` runs the real binary against a SQLite-backed reference handler: a naive handler (32 copies write 32 orders, body divergence), a check-then-insert handler (31 of 32 copies hit the `UNIQUE` index, 500), an order-dependent handler (500 when the invoice precedes its customer), a handler that skips the timestamp check (accepted expired signature), and an idempotent upsert that passes.
+`crates/webhook-testkit-cli/tests/chaos_cli.rs` runs the real binary against a SQLite-backed reference handler: a naive handler (32 copies write 32 orders, body divergence), a check-then-insert handler (31 of 32 copies hit the `UNIQUE` index, 500), an order-dependent handler (500 when the invoice precedes its customer), a handler that skips the timestamp check (accepted expired signature), and an idempotent upsert that passes.
 
 ## 7. Offline provider simulation
 
-`hookloom simulate <provider> <scenario> --target <url> --secret <dev secret>` sends a provider's realistic event chain in order, signed over the exact bytes, without any network access beyond the target. `hookloom simulate --list` prints the catalog:
+`webhook-testkit simulate <provider> <scenario> --target <url> --secret <dev secret>` sends a provider's realistic event chain in order, signed over the exact bytes, without any network access beyond the target. `webhook-testkit simulate --list` prints the catalog:
 
 | Provider            | Scenarios                                                                                                                                                                                 |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -127,10 +127,10 @@ Every mode also fails on transport errors (unreachable or `--timeout-sec` exceed
 - **Objects a handler can fetch.** Stripe does not guarantee the order of events and suggests fetching the current object, but `api.stripe.com` does not know simulated ones. `--stripe-api[=ADDR]` runs a stand-in that does, while the chain is delivered (`127.0.0.1:12111` by default; `ci-gate` picks a free port). Point the SDK's API base at it: `host`, `port` and `protocol` in Node, `api_base` in Python and Ruby, `BackendConfig.URL` in Go.
   - It returns every object as the last event of its chain leaves it, however far the deliveries have come, as Stripe does when events are late. It also has the objects that no event carries: product, price, payment intent, charge, payment method, invoice payment and line items.
   - It retrieves, lists with filters and pagination, expands, updates top-level fields and metadata, and cancels subscriptions. Anything else is refused with a `400` and named in the report, never answered with made-up data. `stripe-mock` cannot take this place: it is stateless and returns the same fixture for every ID.
-- **Recorded Stripe events.** `--fixture events.json` sends the events in a file instead of a scenario: one event, an array in delivery order, or the output of `stripe events list`. `hookloom export` prints captured Stripe events in that format. They hold whatever customer data Stripe sent, so review them before committing.
-- **Delivery.** Events go out one at a time, each after the previous response (plus `--delay-ms`). The run exits `0` when every delivery got a 2xx and `3` otherwise. `--dry-run` prints the signed headers and bodies as JSON without sending, `--json` prints the delivery report, and `--db` records each delivery as a verified capture so `hookloom chaos run` can replay the chain.
+- **Recorded Stripe events.** `--fixture events.json` sends the events in a file instead of a scenario: one event, an array in delivery order, or the output of `stripe events list`. `webhook-testkit export` prints captured Stripe events in that format. They hold whatever customer data Stripe sent, so review them before committing.
+- **Delivery.** Events go out one at a time, each after the previous response (plus `--delay-ms`). The run exits `0` when every delivery got a 2xx and `3` otherwise. `--dry-run` prints the signed headers and bodies as JSON without sending, `--json` prints the delivery report, and `--db` records each delivery as a verified capture so `webhook-testkit chaos run` can replay the chain.
 
-`crates/hookloom-cli/tests/simulate_cli.rs` runs every scenario through the real binary against a handler that verifies each provider's signature with a 60 s window and checks that it received exactly the dry-run bytes in order, then feeds a recorded Stripe chain into `chaos run`.
+`crates/webhook-testkit-cli/tests/simulate_cli.rs` runs every scenario through the real binary against a handler that verifies each provider's signature with a 60 s window and checks that it received exactly the dry-run bytes in order, then feeds a recorded Stripe chain into `chaos run`.
 
 ## 8. Edit, re-sign and replay
 
@@ -158,11 +158,11 @@ The console edits one captured body and replays it at a local handler, either re
 - **Who may call it.** Both API paths require a loopback peer address and a loopback `Host`, and refuse requests that carry forwarding headers (`X-Forwarded-For`, `Forwarded`, `CF-Connecting-IP`), because a public tunnel in front of the wiretap also connects from loopback. `POST` also requires `Content-Type: application/json` and, when `Origin` is present, an `Origin` equal to `Host`, so another web page cannot trigger a replay.
 - **Where it may send.** Only loopback targets (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`) and the `--forward` origin.
 
-`crates/hookloom-cli/tests/replay_cli.rs` captures one signed delivery per provider with the real `hookloom listen`, edits it through this API, and checks that a verifying handler accepts the re-signed bytes and rejects the preserved signature.
+`crates/webhook-testkit-cli/tests/replay_cli.rs` captures one signed delivery per provider with the real `webhook-testkit listen`, edits it through this API, and checks that a verifying handler accepts the re-signed bytes and rejects the preserved signature.
 
 ## 9. CI gate
 
-`hookloom ci-gate --target <command> --provider <provider>` starts the user's server, fires simulated provider chains (section 7) at its webhook route, and turns the result into an exit code. The route defaults to `http://localhost:3000/webhooks/<provider>` (`--url`).
+`webhook-testkit ci-gate --target <command> --provider <provider>` starts the user's server, fires simulated provider chains (section 7) at its webhook route, and turns the result into an exit code. The route defaults to `http://localhost:3000/webhooks/<provider>` (`--url`).
 
 | Check               | Sends                                                                                                                                                                         | Fails when                                                                                                                                                                                        |
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -182,7 +182,7 @@ All checks also fail when the server cannot be reached. `--skip <check>` leaves 
 - **Fresh events, fixed order.** Event IDs differ between checks and between runs. A repeated ID would be recognized as already handled, so the storm would pass without testing anything against a database that outlives the run. The shuffle depends only on `--seed`, so a verdict does not change from one run to the next because of it.
 - **Events the handler can process.** `--api-version`, `--id` and `--set` work as in section 7, so a handler that looks up a user or a price finds it. `--fixture` (repeatable) fires recorded Stripe chains; without `--scenario` they replace the built-in ones. In a fixture every event ID and every `data.object.id` is new in each check, wherever it appears in the chain, and IDs the chain only refers to stay as recorded. `--id` takes only objects that exist before the chain (`customer`, `price`, `product`): with a fixed subscription or invoice, every check after the first would be about an object the handler already processed.
 - **Backwards as well as shuffled.** Delivering a chain in reverse puts every event ahead of everything it depends on. One shuffle can leave the pair that matters in order.
-- **Signing secret.** `--secret`, else the value the server would already read from `--secret-env` (default `<PROVIDER>_WEBHOOK_SECRET`), else a built-in test secret. The gate sets it in the server's environment under that name and as `HOOKLOOM_WEBHOOK_SECRET`. Reports name the source, never the value.
+- **Signing secret.** `--secret`, else the value the server would already read from `--secret-env` (default `<PROVIDER>_WEBHOOK_SECRET`), else a built-in test secret. The gate sets it in the server's environment under that name and as `WEBHOOK_TESTKIT_SECRET`. Reports name the source, never the value.
 - **State, not only responses.** Most handlers answer `{"received":true}` whatever happens, so the gate can compare what they stored instead. `--state` is a command that prints it, one fact per line (`psql "$DATABASE_URL" -Atc 'select id, status from subscriptions'`). What it prints about the baseline chain is the reference, and every other way of delivering a chain must leave the same lines: a missing line is a lost event, an extra one a repeated effect, a different one an event that overwrote newer data. No expected values have to be written down.
   - Chains differ only in their generated values. The gate finds these by comparing two chains built from one scenario, and replaces them with names (`<sub_1>`, `<in_1>`), so that the lines of two chains can be compared. The order of the lines does not matter.
   - Only lines that mention a generated value of the chain count. Other data, earlier runs and seed rows are ignored. Row IDs and write times differ between any two deliveries, so the command must leave them out.
@@ -197,7 +197,7 @@ All checks also fail when the server cannot be reached. `--skip <check>` leaves 
 
 `action.yml` wraps the command as a composite GitHub Action. It builds the CLI from the action's own sources, caches the binary under a digest of them, and exposes `exit-code`, so a workflow can tell findings from a gate that could not run.
 
-`crates/hookloom-cli/tests/ci_gate_cli.rs` runs the real binary against a real server process: a correct handler passes for all eight providers, and seven regressions (duplicated effects, check-then-insert, order dependence, accepted expired, unsigned, re-serialized and unverified deliveries) each fail the checks that cover them and no others. Four more that answer `{"received":true}` to everything (last arrival wins, dedupe by event ID only, marked before the work, ignored) are caught by their stored state alone. A handler that fetches from Stripe passes against the stand-in, and one that marks the event first fails `api-outage`. The `ci-gate-action` CI job uses the action itself on Linux and macOS.
+`crates/webhook-testkit-cli/tests/ci_gate_cli.rs` runs the real binary against a real server process: a correct handler passes for all eight providers, and seven regressions (duplicated effects, check-then-insert, order dependence, accepted expired, unsigned, re-serialized and unverified deliveries) each fail the checks that cover them and no others. Four more that answer `{"received":true}` to everything (last arrival wins, dedupe by event ID only, marked before the work, ignored) are caught by their stored state alone. A handler that fetches from Stripe passes against the stand-in, and one that marks the event first fails `api-outage`. The `ci-gate-action` CI job uses the action itself on Linux and macOS.
 
 ## 10. Measurement gates
 

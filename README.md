@@ -1,10 +1,10 @@
-# Hookloom
+# Webhook Testkit
 
 [한국어](README.ko.md)
 
 Local-first webhook wiretap, self-hosted Cloudflare Workers + Durable Objects tunnel, constant-time HMAC verifier, and idempotency chaos studio.
 
-Hookloom captures exact raw webhook payload bytes before any JSON re-serialization, verifies provider signatures (Stripe, Paddle, GitHub, Standard Webhooks, Clerk / Svix, Linear, Shopify, ElevenLabs) in constant time with replay-window enforcement, fires realistic signed provider event chains offline (`hookloom simulate`), stress-tests local handlers with seeded chaos schedules (`DuplicateStorm`, `OutOfOrderBurst`, `ExpiredTimestampReplay`, `LatencyJitter`), and compiles multi-sample captures directly into Zod schemas and ready-to-run Vitest idempotency regression suites.
+Webhook Testkit captures exact raw webhook payload bytes before any JSON re-serialization, verifies provider signatures (Stripe, Paddle, GitHub, Standard Webhooks, Clerk / Svix, Linear, Shopify, ElevenLabs) in constant time with replay-window enforcement, fires realistic signed provider event chains offline (`webhook-testkit simulate`), stress-tests local handlers with seeded chaos schedules (`DuplicateStorm`, `OutOfOrderBurst`, `ExpiredTimestampReplay`, `LatencyJitter`), and compiles multi-sample captures directly into Zod schemas and ready-to-run Vitest idempotency regression suites.
 
 - [Wiretap, HMAC, and chaos architecture](docs/design.md) — raw-byte preservation invariants, dual-mode local + self-hosted Durable Object tunnel protocol, and chaos planner semantics.
 - [Roadmap and acceptance gates](ROADMAP.md) — milestone plan and cryptographic/chaos verification targets.
@@ -12,28 +12,28 @@ Hookloom captures exact raw webhook payload bytes before any JSON re-serializati
 
 ## Workspace layout
 
-| Path                   | Stack                                               | Purpose                                                                                                                      |
-| ---------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `crates/hookloom-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | Constant-time RFC 2104 HMAC signers/verifiers, `CaptureStore`, `TunnelEnvelope`, and seeded `ChaosPlanner`                   |
-| `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` single binary (`listen`, `connect`, `simulate`, `chaos plan`, `chaos run`, `ci-gate`, `export`, `sign`, `seed`)   |
-| `packages/codegen`     | TypeScript 7.1 (`tsrs`)                             | `@hookloom/codegen` multi-sample JSON -> Zod schema compiler and Vitest idempotency suite generator                          |
-| `apps/relay-worker`    | Cloudflare Workers, Durable Objects, TypeScript 7.1 | Self-hostable edge relay: `/ingest/:endpointId` ingress, `/connect/:endpointId` token-gated CLI WebSocket                    |
-| `apps/console`         | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | Capture vault inspector, payload editor with re-signed replay, live Zod/Vitest codegen previewer, and endpoint latency chart |
+| Path                          | Stack                                               | Purpose                                                                                                                           |
+| ----------------------------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/webhook-testkit-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | Constant-time RFC 2104 HMAC signers/verifiers, `CaptureStore`, `TunnelEnvelope`, and seeded `ChaosPlanner`                        |
+| `crates/webhook-testkit-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `webhook-testkit` single binary (`listen`, `connect`, `simulate`, `chaos plan`, `chaos run`, `ci-gate`, `export`, `sign`, `seed`) |
+| `packages/codegen`            | TypeScript 7.1 (`tsrs`)                             | `@webhook-testkit/codegen` multi-sample JSON -> Zod schema compiler and Vitest idempotency suite generator                        |
+| `apps/relay-worker`           | Cloudflare Workers, Durable Objects, TypeScript 7.1 | Self-hostable edge relay: `/ingest/:endpointId` ingress, `/connect/:endpointId` token-gated CLI WebSocket                         |
+| `apps/console`                | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | Capture vault inspector, payload editor with re-signed replay, live Zod/Vitest codegen previewer, and endpoint latency chart      |
 
 ## Quickstart
 
 ```sh
-mise trust
-mise install
-mise run check
+cargo install webhook-testkit
 ```
+
+This needs Rust 1.100 or newer and a C compiler, because SQLite is built in. In a checkout of this repository, run `mise trust && mise install` once and use `cargo run -p webhook-testkit --` in place of `webhook-testkit`; `mise run check` runs every check.
 
 Sign payloads, generate chaos schedules, or run the local wiretap from the CLI:
 
 ```sh
-cargo run -p hookloom -- sign --provider stripe --secret whsec_dev --payload '{"id":"evt_1"}'
-cargo run -p hookloom -- chaos plan --events evt_created,evt_paid --copies 5
-cargo run -p hookloom -- listen --listen 127.0.0.1:4242 --secret whsec_dev
+webhook-testkit sign --provider stripe --secret whsec_dev --payload '{"id":"evt_1"}'
+webhook-testkit chaos plan --events evt_created,evt_paid --copies 5
+webhook-testkit listen --listen 127.0.0.1:4242 --secret whsec_dev
 ```
 
 `listen` and `connect` detect the provider from the signature header unless `--provider` is given, and record unsigned or unrecognized deliveries too (provider `unknown`), with their HTTP method and path.
@@ -44,10 +44,10 @@ Put the wiretap between the Stripe CLI (or any local sender) and your app:
 
 ```sh
 stripe listen --forward-to localhost:4242/webhooks/stripe
-cargo run -p hookloom -- listen --forward http://localhost:3000 --secret whsec_...
+webhook-testkit listen --forward http://localhost:3000 --secret whsec_...
 ```
 
-Your app gets the exact bytes and headers, Stripe gets your app's answer, and every delivery is kept in `hookloom.db` for the console and `chaos run`. `--secret` is the one `stripe listen` prints, and is only used to mark captures as verified. No relay and no Cloudflare account are needed.
+Your app gets the exact bytes and headers, Stripe gets your app's answer, and every delivery is kept in `webhook-testkit.db` for the console and `chaos run`. `--secret` is the one `stripe listen` prints, and is only used to mark captures as verified. No relay and no Cloudflare account are needed.
 
 ## Receive real webhooks through your own relay
 
@@ -56,21 +56,21 @@ Deploy the relay Worker to your Cloudflare account and give it a token:
 ```sh
 cd apps/relay-worker
 pnpm exec wrangler deploy
-openssl rand -hex 32 | tee /dev/stderr | pnpm exec wrangler secret put HOOKLOOM_RELAY_TOKEN
+openssl rand -hex 32 | tee /dev/stderr | pnpm exec wrangler secret put WEBHOOK_TESTKIT_RELAY_TOKEN
 ```
 
 Attach the CLI with the same token and point the provider at the printed ingest URL (`https://<relay>/ingest/<endpoint>`):
 
 ```sh
-export HOOKLOOM_RELAY_TOKEN=<token>
-cargo run -p hookloom -- connect \
-  --relay wss://hookloom-relay.<account>.workers.dev \
+export WEBHOOK_TESTKIT_RELAY_TOKEN=<token>
+webhook-testkit connect \
+  --relay wss://webhook-testkit-relay.<account>.workers.dev \
   --endpoint stripe-dev \
   --forward http://localhost:3000/webhooks/stripe \
   --secret whsec_...
 ```
 
-Each delivery reaches your app with the exact bytes and headers the provider sent. The relay answers the provider with your app's status code, and the CLI stores the delivery, status and latency in `hookloom.db`. `--secret` is optional and only marks captures as verified; your app still does its own verification. `--forward` also accepts `https://`; add `--forward-ca dev-ca.pem` when the local server uses a self-signed or mkcert certificate. Tunnel routes, envelopes and failure statuses are specified in [docs/design.md](docs/design.md#5-tunnel-protocol).
+Each delivery reaches your app with the exact bytes and headers the provider sent. The relay answers the provider with your app's status code, and the CLI stores the delivery, status and latency in `webhook-testkit.db`. `--secret` is optional and only marks captures as verified; your app still does its own verification. `--forward` also accepts `https://`; add `--forward-ca dev-ca.pem` when the local server uses a self-signed or mkcert certificate. Tunnel routes, envelopes and failure statuses are specified in [docs/design.md](docs/design.md#5-tunnel-protocol).
 
 To run the whole path locally on workerd (relay, CLI and an HMAC-verifying target), run `mise run e2e:tunnel`.
 
@@ -79,31 +79,31 @@ To run the whole path locally on workerd (relay, CLI and an HMAC-verifying targe
 Fire a realistic, signed event chain at your handler without any provider account:
 
 ```sh
-cargo run -p hookloom -- simulate stripe subscription-lifecycle \
+webhook-testkit simulate stripe subscription-lifecycle \
   --target http://localhost:3000/webhooks/stripe --secret whsec_dev
-cargo run -p hookloom -- simulate --list
+webhook-testkit simulate --list
 ```
 
-Each chain shares its customer, subscription, order or issue IDs across events, carries the provider's own metadata headers, and is signed over the exact bytes at timestamps one second apart ending now. Scenarios cover Stripe (`subscription-lifecycle`, `payment-failure`), Paddle, GitHub (`pull-request-lifecycle`), Standard Webhooks, Clerk (`user-lifecycle`), Linear (`issue-lifecycle`), Shopify (`order-lifecycle`) and ElevenLabs (`post-call`, `call-failure`). The command exits `3` if any delivery is not answered with a 2xx. `--dry-run` prints the signed requests, `--seed` and `--at` make the bytes reproducible, and `--db hookloom.db` records the chain so `chaos run` can replay it. Details are in [docs/design.md](docs/design.md#7-offline-provider-simulation).
+Each chain shares its customer, subscription, order or issue IDs across events, carries the provider's own metadata headers, and is signed over the exact bytes at timestamps one second apart ending now. Scenarios cover Stripe (`subscription-lifecycle`, `payment-failure`), Paddle, GitHub (`pull-request-lifecycle`), Standard Webhooks, Clerk (`user-lifecycle`), Linear (`issue-lifecycle`), Shopify (`order-lifecycle`) and ElevenLabs (`post-call`, `call-failure`). The command exits `3` if any delivery is not answered with a 2xx. `--dry-run` prints the signed requests, `--seed` and `--at` make the bytes reproducible, and `--db webhook-testkit.db` records the chain so `chaos run` can replay it. Details are in [docs/design.md](docs/design.md#7-offline-provider-simulation).
 
 Make Stripe events match your backend, so that it finds the user and the price it looks up:
 
 ```sh
-cargo run -p hookloom -- simulate stripe subscription-lifecycle \
+webhook-testkit simulate stripe subscription-lifecycle \
   --target http://localhost:3000/webhooks/stripe --secret whsec_dev \
   --api-version 2025-02-24.acacia \
   --id price=price_1Abc \
   --set checkout.session.completed:data.object.client_reference_id=user_1
 ```
 
-`--api-version` defaults to `2026-12-16.endive`. Use the version your SDK is pinned to: the Go and .NET SDKs reject events from another release train. If your handler fetches objects from Stripe, add `--stripe-api` and point your SDK at `http://127.0.0.1:12111`. For events the scenarios do not cover, send real ones with `--fixture events.json`, written by `stripe events list` or by `hookloom export` from your captures.
+`--api-version` defaults to `2026-12-16.endive`. Use the version your SDK is pinned to: the Go and .NET SDKs reject events from another release train. If your handler fetches objects from Stripe, add `--stripe-api` and point your SDK at `http://127.0.0.1:12111`. For events the scenarios do not cover, send real ones with `--fixture events.json`, written by `stripe events list` or by `webhook-testkit export` from your captures.
 
 ## Replay captures under chaos
 
 Replay what you captured at your handler and fail when it is not idempotent:
 
 ```sh
-cargo run -p hookloom -- chaos run --db hookloom.db \
+webhook-testkit chaos run --db webhook-testkit.db \
   --target http://localhost:3000/webhooks/stripe \
   --mode duplicate-storm --copies 32 --secret whsec_...
 ```
@@ -115,7 +115,7 @@ The exact captured bytes are re-signed with `--secret` at the current timestamp 
 Add the gate to a GitHub Actions job, after your install and build steps:
 
 ```yaml
-- uses: kjmin-dev/hookloom@main
+- uses: kjmin-dev/webhook-testkit@v0.1.0
   with:
     command: npm start
     provider: stripe
@@ -171,7 +171,7 @@ For rules of your own, `assert` runs a command that fails when the data is wrong
 The same check runs anywhere:
 
 ```sh
-cargo run -p hookloom -- ci-gate --target "npm start" --provider stripe
+webhook-testkit ci-gate --target "npm start" --provider stripe
 ```
 
 The checks, options and exit codes are specified in [docs/design.md](docs/design.md#9-ci-gate).
@@ -182,7 +182,7 @@ The checks, options and exit codes are specified in [docs/design.md](docs/design
 pnpm dev:console
 ```
 
-The console talks to `hookloom listen` or `hookloom connect` through a same-origin proxy to `http://127.0.0.1:4242`; set `HOOKLOOM_API` to use another address. Without a running CLI it shows demo data.
+The console talks to `webhook-testkit listen` or `webhook-testkit connect` through a same-origin proxy to `http://127.0.0.1:4242`; set `WEBHOOK_TESTKIT_API` to use another address. Without a running CLI it shows demo data.
 
 Select a capture to edit its body and replay it at your local handler:
 
@@ -194,7 +194,7 @@ The editor shows what changed, whether the request went out with a valid signatu
 ## Schema & Vitest regression codegen
 
 ```ts
-import { generateVitestIdempotencySuite, inferZodSchemaSource } from '@hookloom/codegen';
+import { generateVitestIdempotencySuite, inferZodSchemaSource } from '@webhook-testkit/codegen';
 
 const zodSource = inferZodSchemaSource('InvoicePaidSchema', capturedPayloads);
 const vitestSource = generateVitestIdempotencySuite({

@@ -1,10 +1,10 @@
-# Hookloom
+# Webhook Testkit
 
 [English](README.md)
 
 웹훅(Webhook) 개발과 검증을 위한 로컬 퍼스트 와이어탭 · 셀프호스트 Cloudflare Workers/Durable Objects 터널 · 상수 시간 HMAC 서명 검증기 · 멱등성 카오스 스튜디오입니다.
 
-외부 SaaS 터널 계정에 종속되지 않고 오프라인에서도 Rust 단일 바이너리(`hookloom`)만으로 Stripe, Paddle, GitHub, Standard Webhooks, Clerk(Svix), Linear, Shopify, ElevenLabs 서명 생성·검증, 실제와 같은 서명된 이벤트 체인 시뮬레이션(`hookloom simulate`), 멱등성 스트레스 테스트(동시 중복 폭격, 이벤트 역순 도착, 만료 타임스탬프 재생, 지연 지터)를 수행할 수 있으며, 실제 외부 수신이 필요할 때는 레포 내 Cloudflare Worker + Durable Object를 본인 계정에 배포해 원본 바이트 손실 없이 연결합니다.
+외부 SaaS 터널 계정에 종속되지 않고 오프라인에서도 Rust 단일 바이너리(`webhook-testkit`)만으로 Stripe, Paddle, GitHub, Standard Webhooks, Clerk(Svix), Linear, Shopify, ElevenLabs 서명 생성·검증, 실제와 같은 서명된 이벤트 체인 시뮬레이션(`webhook-testkit simulate`), 멱등성 스트레스 테스트(동시 중복 폭격, 이벤트 역순 도착, 만료 타임스탬프 재생, 지연 지터)를 수행할 수 있으며, 실제 외부 수신이 필요할 때는 레포 내 Cloudflare Worker + Durable Object를 본인 계정에 배포해 원본 바이트 손실 없이 연결합니다.
 
 - [설계 문서](docs/design.md) — 원본 바이트(Raw-byte) 보존 원칙, 상수 시간 HMAC 비교, 카오스 스케줄러, DO 터널 프로토콜 명세
 - [로드맵 및 검증 기준](ROADMAP.md) — 마일스톤과 보안·정합성 검증 게이트
@@ -12,21 +12,21 @@
 
 ## 구성
 
-| 경로                   | 스택                                                | 역할                                                                                                                         |
-| ---------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `crates/hookloom-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | 8개 프로바이더 상수 시간 HMAC 서명·검증, `CaptureStore`, 카오스 플래너, 시뮬레이션 시나리오                                  |
-| `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` CLI 및 로컬 HTTP 와이어탭 (`listen`, `connect`, `simulate`, `chaos plan`, `chaos run`, `ci-gate`, `sign`, `seed`) |
-| `packages/codegen`     | TypeScript 7.1 (`tsrs`)                             | `@hookloom/codegen` 다중 샘플 Zod 스키마 추론기 및 Vitest 멱등성 회귀 테스트 생성기                                          |
-| `apps/relay-worker`    | Cloudflare Workers, Durable Objects, TypeScript 7.1 | 원클릭 셀프호스트 WebSocket 엣지 릴레이                                                                                      |
-| `apps/console`         | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | 웹훅 캡처 보트, 페이로드 편집·재서명 재전송, 실시간 Zod/Vitest 코드젠 프리뷰, 응답 지연 차트 콘솔                            |
+| 경로                          | 스택                                                | 역할                                                                                                                                |
+| ----------------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/webhook-testkit-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | 8개 프로바이더 상수 시간 HMAC 서명·검증, `CaptureStore`, 카오스 플래너, 시뮬레이션 시나리오                                         |
+| `crates/webhook-testkit-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `webhook-testkit` CLI 및 로컬 HTTP 와이어탭 (`listen`, `connect`, `simulate`, `chaos plan`, `chaos run`, `ci-gate`, `sign`, `seed`) |
+| `packages/codegen`            | TypeScript 7.1 (`tsrs`)                             | `@webhook-testkit/codegen` 다중 샘플 Zod 스키마 추론기 및 Vitest 멱등성 회귀 테스트 생성기                                          |
+| `apps/relay-worker`           | Cloudflare Workers, Durable Objects, TypeScript 7.1 | 원클릭 셀프호스트 WebSocket 엣지 릴레이                                                                                             |
+| `apps/console`                | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | 웹훅 캡처 보트, 페이로드 편집·재서명 재전송, 실시간 Zod/Vitest 코드젠 프리뷰, 응답 지연 차트 콘솔                                   |
 
 ## 시작하기
 
 ```sh
-mise trust
-mise install
-mise run check
+cargo install webhook-testkit
 ```
+
+Rust 1.100 이상과 C 컴파일러가 필요합니다(SQLite를 함께 빌드합니다). 이 레포를 체크아웃해서 쓸 때는 `mise trust && mise install`을 한 번 실행하고, `webhook-testkit` 대신 `cargo run -p webhook-testkit --`를 씁니다. 모든 검사는 `mise run check`로 돌립니다.
 
 ## 로컬 앱이 받는 웹훅 지켜보기
 
@@ -34,10 +34,10 @@ Stripe CLI(또는 다른 로컬 발신자)와 앱 사이에 와이어탭을 둡�
 
 ```sh
 stripe listen --forward-to localhost:4242/webhooks/stripe
-cargo run -p hookloom -- listen --forward http://localhost:3000 --secret whsec_...
+webhook-testkit listen --forward http://localhost:3000 --secret whsec_...
 ```
 
-앱은 원본 바이트와 헤더를 그대로 받고, Stripe는 앱의 응답을 받으며, 모든 전달은 콘솔과 `chaos run`에서 쓸 수 있도록 `hookloom.db`에 남습니다. `--secret`은 `stripe listen`이 출력하는 값이고, 캡처에 검증 여부를 표시하는 데만 씁니다. 릴레이도 Cloudflare 계정도 필요 없습니다.
+앱은 원본 바이트와 헤더를 그대로 받고, Stripe는 앱의 응답을 받으며, 모든 전달은 콘솔과 `chaos run`에서 쓸 수 있도록 `webhook-testkit.db`에 남습니다. `--secret`은 `stripe listen`이 출력하는 값이고, 캡처에 검증 여부를 표시하는 데만 씁니다. 릴레이도 Cloudflare 계정도 필요 없습니다.
 
 ## 내 릴레이로 실제 웹훅 받기
 
@@ -46,21 +46,21 @@ cargo run -p hookloom -- listen --forward http://localhost:3000 --secret whsec_.
 ```sh
 cd apps/relay-worker
 pnpm exec wrangler deploy
-openssl rand -hex 32 | tee /dev/stderr | pnpm exec wrangler secret put HOOKLOOM_RELAY_TOKEN
+openssl rand -hex 32 | tee /dev/stderr | pnpm exec wrangler secret put WEBHOOK_TESTKIT_RELAY_TOKEN
 ```
 
 같은 토큰으로 CLI를 연결하고, 출력된 ingest URL(`https://<relay>/ingest/<endpoint>`)을 프로바이더 웹훅 주소로 등록합니다.
 
 ```sh
-export HOOKLOOM_RELAY_TOKEN=<token>
-cargo run -p hookloom -- connect \
-  --relay wss://hookloom-relay.<account>.workers.dev \
+export WEBHOOK_TESTKIT_RELAY_TOKEN=<token>
+webhook-testkit connect \
+  --relay wss://webhook-testkit-relay.<account>.workers.dev \
   --endpoint stripe-dev \
   --forward http://localhost:3000/webhooks/stripe \
   --secret whsec_...
 ```
 
-웹훅은 프로바이더가 보낸 바이트와 헤더 그대로 로컬 앱에 전달됩니다. `--provider`를 생략하면 서명 헤더로 프로바이더를 감지하고, 서명이 없거나 알 수 없는 요청도 HTTP 메서드·경로와 함께 `unknown`으로 기록합니다. 릴레이는 로컬 앱의 응답 코드를 프로바이더에 그대로 돌려주고, CLI는 전달 내역·응답 코드·지연 시간을 `hookloom.db`에 기록합니다. `--secret`은 선택 사항으로, 캡처에 서명 검증 여부를 표시하는 용도입니다. `--forward`에는 `https://` 주소도 쓸 수 있고, 로컬 서버가 자체 서명이나 mkcert 인증서를 쓰면 `--forward-ca dev-ca.pem`을 함께 지정합니다. 라우트, 메시지 형식, 실패 시 응답 코드는 [설계 문서](docs/design.md#5-tunnel-protocol)에 정리되어 있습니다.
+웹훅은 프로바이더가 보낸 바이트와 헤더 그대로 로컬 앱에 전달됩니다. `--provider`를 생략하면 서명 헤더로 프로바이더를 감지하고, 서명이 없거나 알 수 없는 요청도 HTTP 메서드·경로와 함께 `unknown`으로 기록합니다. 릴레이는 로컬 앱의 응답 코드를 프로바이더에 그대로 돌려주고, CLI는 전달 내역·응답 코드·지연 시간을 `webhook-testkit.db`에 기록합니다. `--secret`은 선택 사항으로, 캡처에 서명 검증 여부를 표시하는 용도입니다. `--forward`에는 `https://` 주소도 쓸 수 있고, 로컬 서버가 자체 서명이나 mkcert 인증서를 쓰면 `--forward-ca dev-ca.pem`을 함께 지정합니다. 라우트, 메시지 형식, 실패 시 응답 코드는 [설계 문서](docs/design.md#5-tunnel-protocol)에 정리되어 있습니다.
 
 릴레이·CLI·HMAC 검증 타깃 전체 경로를 로컬 workerd에서 확인하려면 `mise run e2e:tunnel`을 실행합니다.
 
@@ -69,31 +69,31 @@ cargo run -p hookloom -- connect \
 프로바이더 계정 없이 실제와 같은 서명된 이벤트 체인을 핸들러로 보냅니다.
 
 ```sh
-cargo run -p hookloom -- simulate stripe subscription-lifecycle \
+webhook-testkit simulate stripe subscription-lifecycle \
   --target http://localhost:3000/webhooks/stripe --secret whsec_dev
-cargo run -p hookloom -- simulate --list
+webhook-testkit simulate --list
 ```
 
-한 체인의 이벤트들은 같은 고객·구독·주문·이슈 ID를 공유하고, 프로바이더 고유 메타데이터 헤더를 달며, 현재 시각까지 1초 간격 타임스탬프로 원본 바이트에 서명됩니다. 시나리오는 Stripe(`subscription-lifecycle`, `payment-failure`), Paddle, GitHub(`pull-request-lifecycle`), Standard Webhooks, Clerk(`user-lifecycle`), Linear(`issue-lifecycle`), Shopify(`order-lifecycle`), ElevenLabs(`post-call`, `call-failure`)를 제공합니다. 2xx가 아닌 응답이 하나라도 있으면 종료 코드 `3`으로 끝납니다. `--dry-run`은 서명된 요청을 출력만 하고, `--seed`와 `--at`으로 바이트를 재현할 수 있으며, `--db hookloom.db`로 기록하면 `chaos run`으로 다시 재전송할 수 있습니다. 자세한 내용은 [설계 문서](docs/design.md#7-offline-provider-simulation)에 있습니다.
+한 체인의 이벤트들은 같은 고객·구독·주문·이슈 ID를 공유하고, 프로바이더 고유 메타데이터 헤더를 달며, 현재 시각까지 1초 간격 타임스탬프로 원본 바이트에 서명됩니다. 시나리오는 Stripe(`subscription-lifecycle`, `payment-failure`), Paddle, GitHub(`pull-request-lifecycle`), Standard Webhooks, Clerk(`user-lifecycle`), Linear(`issue-lifecycle`), Shopify(`order-lifecycle`), ElevenLabs(`post-call`, `call-failure`)를 제공합니다. 2xx가 아닌 응답이 하나라도 있으면 종료 코드 `3`으로 끝납니다. `--dry-run`은 서명된 요청을 출력만 하고, `--seed`와 `--at`으로 바이트를 재현할 수 있으며, `--db webhook-testkit.db`로 기록하면 `chaos run`으로 다시 재전송할 수 있습니다. 자세한 내용은 [설계 문서](docs/design.md#7-offline-provider-simulation)에 있습니다.
 
 핸들러가 조회하는 사용자와 가격을 찾을 수 있도록 Stripe 이벤트를 내 백엔드에 맞춥니다.
 
 ```sh
-cargo run -p hookloom -- simulate stripe subscription-lifecycle \
+webhook-testkit simulate stripe subscription-lifecycle \
   --target http://localhost:3000/webhooks/stripe --secret whsec_dev \
   --api-version 2025-02-24.acacia \
   --id price=price_1Abc \
   --set checkout.session.completed:data.object.client_reference_id=user_1
 ```
 
-`--api-version`의 기본값은 `2026-12-16.endive`이며, SDK가 고정한 버전을 지정합니다. Go와 .NET SDK는 릴리스 계열이 다른 이벤트를 거부합니다. 핸들러가 Stripe에서 객체를 조회한다면 `--stripe-api`를 추가하고 SDK가 `http://127.0.0.1:12111`을 쓰게 합니다. 시나리오에 없는 이벤트는 `stripe events list`나 `hookloom export`(내 캡처)로 만든 파일을 `--fixture events.json`으로 보냅니다.
+`--api-version`의 기본값은 `2026-12-16.endive`이며, SDK가 고정한 버전을 지정합니다. Go와 .NET SDK는 릴리스 계열이 다른 이벤트를 거부합니다. 핸들러가 Stripe에서 객체를 조회한다면 `--stripe-api`를 추가하고 SDK가 `http://127.0.0.1:12111`을 쓰게 합니다. 시나리오에 없는 이벤트는 `stripe events list`나 `webhook-testkit export`(내 캡처)로 만든 파일을 `--fixture events.json`으로 보냅니다.
 
 ## 캡처를 chaos 조건으로 재전송하기
 
 캡처한 웹훅을 핸들러에 다시 보내, 멱등하지 않으면 실패로 판정합니다.
 
 ```sh
-cargo run -p hookloom -- chaos run --db hookloom.db \
+webhook-testkit chaos run --db webhook-testkit.db \
   --target http://localhost:3000/webhooks/stripe \
   --mode duplicate-storm --copies 32 --secret whsec_...
 ```
@@ -105,7 +105,7 @@ cargo run -p hookloom -- chaos run --db hookloom.db \
 GitHub Actions 작업에서 설치와 빌드 단계 뒤에 추가합니다.
 
 ```yaml
-- uses: kjmin-dev/hookloom@main
+- uses: kjmin-dev/webhook-testkit@v0.1.0
   with:
     command: npm start
     provider: stripe
@@ -161,7 +161,7 @@ FAIL  out-of-order       12 events, reversed and then shuffled within their scen
 같은 검사를 어디서나 실행할 수 있습니다.
 
 ```sh
-cargo run -p hookloom -- ci-gate --target "npm start" --provider stripe
+webhook-testkit ci-gate --target "npm start" --provider stripe
 ```
 
 검사 항목, 옵션, 종료 코드는 [설계 문서](docs/design.md#9-ci-gate)에 정리되어 있습니다.
@@ -172,7 +172,7 @@ cargo run -p hookloom -- ci-gate --target "npm start" --provider stripe
 pnpm dev:console
 ```
 
-콘솔은 `hookloom listen` 또는 `hookloom connect`가 띄우는 `http://127.0.0.1:4242`에 같은 출처 프록시로 연결합니다. 다른 주소는 `HOOKLOOM_API`로 지정하고, CLI가 실행 중이 아니면 데모 데이터를 보여줍니다.
+콘솔은 `webhook-testkit listen` 또는 `webhook-testkit connect`가 띄우는 `http://127.0.0.1:4242`에 같은 출처 프록시로 연결합니다. 다른 주소는 `WEBHOOK_TESTKIT_API`로 지정하고, CLI가 실행 중이 아니면 데모 데이터를 보여줍니다.
 
 캡처를 선택하면 본문을 고쳐 로컬 핸들러로 재전송할 수 있습니다.
 
@@ -183,7 +183,7 @@ pnpm dev:console
 
 ## 스키마와 Vitest 회귀 테스트 생성
 
-콘솔의 _Vitest Suite_ 탭(`@hookloom/codegen`의 `generateVitestIdempotencySuite`)은 캡처한 이벤트를 실행 중인 핸들러로 보내는 테스트를 만듭니다. 프로바이더 방식으로 새로 서명해 한 번, 동시에 여러 번, 서명 후 변조해서, 서명 없이, 오래된 서명으로 보냅니다. `WEBHOOK_URL`과 `WEBHOOK_SECRET`을 지정해 실행합니다. 응답으로는 두 번 기록했는지 알 수 없으므로 `countEffects()`에 데이터베이스 조회를 채워 넣어야 하고, 그전까지 해당 테스트는 건너뜀으로 표시됩니다.
+콘솔의 _Vitest Suite_ 탭(`@webhook-testkit/codegen`의 `generateVitestIdempotencySuite`)은 캡처한 이벤트를 실행 중인 핸들러로 보내는 테스트를 만듭니다. 프로바이더 방식으로 새로 서명해 한 번, 동시에 여러 번, 서명 후 변조해서, 서명 없이, 오래된 서명으로 보냅니다. `WEBHOOK_URL`과 `WEBHOOK_SECRET`을 지정해 실행합니다. 응답으로는 두 번 기록했는지 알 수 없으므로 `countEffects()`에 데이터베이스 조회를 채워 넣어야 하고, 그전까지 해당 테스트는 건너뜀으로 표시됩니다.
 
 ## 라이선스
 

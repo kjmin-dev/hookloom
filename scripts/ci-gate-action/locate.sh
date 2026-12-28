@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if [[ ${RUNNER_OS:-} == Windows ]]; then
-  echo "::error::The Hookloom gate supports Linux and macOS runners."
+  echo "::error::The Webhook Testkit gate supports Linux and macOS runners."
   exit 1
 fi
 
@@ -16,5 +16,5 @@ digest=$(
 )
 {
   echo "digest=$digest"
-  echo "root=$HOME/.cache/hookloom-ci-gate/$digest"
+  echo "root=$HOME/.cache/webhook-testkit-ci-gate/$digest"
 } >>"$GITHUB_OUTPUT"
