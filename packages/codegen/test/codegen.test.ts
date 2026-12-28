@@ -13,14 +13,23 @@ describe('@hookloom/codegen schema inference and Vitest suite generation', () =>
     expect(zodCode).toContain('export type SubscriptionUpdatedSchemaPayload');
   });
 
-  it('generates an idempotency regression test template preserving exact raw JSON', () => {
+  it('keeps the exact body and only the headers that describe the event', () => {
     const suite = generateVitestIdempotencySuite({
-      provider: 'stripe',
-      eventName: 'invoice.paid',
-      sampleRawBody: '{"id":"evt_1","type":"invoice.paid"}',
+      provider: 'github',
+      eventName: 'push',
+      sampleRawBody: '{ "ref":"refs/heads/main",\r\n "n":1.0 }',
+      headers: {
+        'X-GitHub-Event': 'push',
+        'X-Hub-Signature-256': 'sha256=captured',
+        Cookie: 'session=1',
+        Host: 'relay.example.com',
+      },
     });
 
-    expect(suite).toContain("describe('stripe webhook handler — invoice.paid'");
-    expect(suite).toContain('Array.from({ length: 5 }');
+    expect(suite).toContain(String.raw`"{ \"ref\":\"refs/heads/main\",\r\n \"n\":1.0 }"`);
+    expect(suite).toContain('"x-github-event": "push"');
+    expect(suite).not.toMatch(/captured|session=1|relay\.example/);
+    // GitHub signs no time, so there is no such thing as an expired delivery.
+    expect(suite).not.toContain('15 minutes ago');
   });
 });
