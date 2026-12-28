@@ -149,7 +149,34 @@ The console edits one captured body and replays it at a local handler, either re
 
 `crates/hookloom-cli/tests/replay_cli.rs` captures one signed delivery per provider with the real `hookloom listen`, edits it through this API, and checks that a verifying handler accepts the re-signed bytes and rejects the preserved signature.
 
-## 9. Measurement gates
+## 9. CI gate
+
+`hookloom ci-gate --target <command> --provider <provider>` starts the user's server, fires simulated provider chains (section 7) at its webhook route, and turns the result into an exit code. The route defaults to `http://localhost:3000/webhooks/<provider>` (`--url`).
+
+| Check               | Sends                                                                          | Fails when                                                                                                |
+| ------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| `baseline`          | Every event once, validly signed, in order                                     | Any answer is not a 2xx. The other checks are then skipped: they would mean nothing                       |
+| `duplicate-storm`   | `--copies` concurrent copies of each event, one event at a time in chain order | Any 5xx, every copy rejected, or copies get different statuses or bodies (`--status-only` ignores bodies) |
+| `out-of-order`      | Each chain backwards, then shuffled by `--seed` with 15 ms between events      | Any 4xx or 5xx                                                                                            |
+| `expired-timestamp` | Every event signed 900 s in the past. Skipped for GitHub and Shopify           | A 2xx                                                                                                     |
+| `tampered-body`     | Every event with one space inserted into the JSON after signing                | A 2xx                                                                                                     |
+| `missing-signature` | Every event without its signature headers                                      | A 2xx                                                                                                     |
+| `assert`            | Nothing. Runs the `--assert` command while the server is still up              | The command exits non-zero                                                                                |
+
+All checks also fail when the server cannot be reached. `--skip <check>` leaves one out.
+
+- **Fresh events, fixed order.** Event IDs differ between checks and between runs. A repeated ID would be recognized as already handled, so the storm would pass without testing anything against a database that outlives the run. The shuffle depends only on `--seed`, so a verdict does not change from one run to the next because of it.
+- **Backwards as well as shuffled.** Delivering a chain in reverse puts every event ahead of everything it depends on. One shuffle can leave the pair that matters in order.
+- **Signing secret.** `--secret`, else the value the server would already read from `--secret-env` (default `<PROVIDER>_WEBHOOK_SECRET`), else a built-in test secret. The gate sets it in the server's environment under that name and as `HOOKLOOM_WEBHOOK_SECRET`. Reports name the source, never the value.
+- **What responses cannot show.** A handler that writes a row per copy but always answers `{"received":true}` looks idempotent from outside. `--assert` is for that: a command that fails when the database holds duplicates.
+- **Supervision.** The command runs through `sh -c` in its own process group. The gate refuses to start if something already accepts connections at the route's address, waits up to `--ready-timeout-sec` for a TCP connection, and at the end (also on Ctrl-C and SIGTERM) sends the group SIGTERM, then SIGKILL after 10 s. The server's last output is printed when a check fails or the server does not start. Linux and macOS are supported.
+- **Exit codes.** As for `chaos run`: `0` passed, `3` findings, `1` the gate could not run, `2` usage error.
+
+`action.yml` wraps the command as a composite GitHub Action. It builds the CLI from the action's own sources, caches the binary under a digest of them, and exposes `exit-code`, so a workflow can tell findings from a gate that could not run.
+
+`crates/hookloom-cli/tests/ci_gate_cli.rs` runs the real binary against a real server process: a correct handler passes for all eight providers, and seven regressions (duplicated effects, check-then-insert, order dependence, accepted expired, unsigned, re-serialized and unverified deliveries) each fail the checks that cover them and no others. The `ci-gate-action` CI job uses the action itself on Linux and macOS.
+
+## 10. Measurement gates
 
 | Gate                                        | Workload                                     | Target                             | Status                                                                                                                                |
 | ------------------------------------------- | -------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
