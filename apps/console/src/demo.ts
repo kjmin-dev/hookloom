@@ -21,6 +21,7 @@ function demo(
     durationMs,
     headers: { 'content-type': 'application/json' },
     rawBody,
+    bodyIsText: true,
     payload: parsePayload(rawBody),
   };
 }

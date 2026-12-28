@@ -131,6 +131,19 @@ impl Provider {
         }
     }
 
+    /// Header with the ID a target dedupes deliveries on. `None` for Stripe, Paddle and `ElevenLabs`,
+    /// whose event identity is inside the signed body.
+    pub const fn delivery_id_header(self) -> Option<&'static str> {
+        match self {
+            Self::Github => Some("x-github-delivery"),
+            Self::StandardWebhooks => Some("webhook-id"),
+            Self::Clerk => Some("svix-id"),
+            Self::Linear => Some("linear-delivery"),
+            Self::Shopify => Some("x-shopify-webhook-id"),
+            Self::Stripe | Self::Paddle | Self::ElevenLabs => None,
+        }
+    }
+
     /// Infers the signing scheme from the signature header a delivery carries (case-insensitive).
     pub fn detect(headers: &BTreeMap<String, String>) -> Option<Self> {
         let has = |name: &str| headers.keys().any(|k| k.eq_ignore_ascii_case(name));

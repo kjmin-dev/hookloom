@@ -12,13 +12,13 @@ Hookloom captures exact raw webhook payload bytes before any JSON re-serializati
 
 ## Workspace layout
 
-| Path                   | Stack                                               | Purpose                                                                                                    |
-| ---------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `crates/hookloom-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | Constant-time RFC 2104 HMAC signers/verifiers, `CaptureStore`, `TunnelEnvelope`, and seeded `ChaosPlanner` |
-| `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` single binary (`listen`, `connect`, `simulate`, `chaos plan`, `chaos run`, `sign`, `seed`)      |
-| `packages/codegen`     | TypeScript 7.1 (`tsrs`)                             | `@hookloom/codegen` multi-sample JSON -> Zod schema compiler and Vitest idempotency suite generator        |
-| `apps/relay-worker`    | Cloudflare Workers, Durable Objects, TypeScript 7.1 | Self-hostable edge relay: `/ingest/:endpointId` ingress, `/connect/:endpointId` token-gated CLI WebSocket  |
-| `apps/console`         | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | Capture vault inspector, live Zod/Vitest codegen previewer, and endpoint latency chart                     |
+| Path                   | Stack                                               | Purpose                                                                                                                      |
+| ---------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `crates/hookloom-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | Constant-time RFC 2104 HMAC signers/verifiers, `CaptureStore`, `TunnelEnvelope`, and seeded `ChaosPlanner`                   |
+| `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` single binary (`listen`, `connect`, `simulate`, `chaos plan`, `chaos run`, `sign`, `seed`)                        |
+| `packages/codegen`     | TypeScript 7.1 (`tsrs`)                             | `@hookloom/codegen` multi-sample JSON -> Zod schema compiler and Vitest idempotency suite generator                          |
+| `apps/relay-worker`    | Cloudflare Workers, Durable Objects, TypeScript 7.1 | Self-hostable edge relay: `/ingest/:endpointId` ingress, `/connect/:endpointId` token-gated CLI WebSocket                    |
+| `apps/console`         | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | Capture vault inspector, payload editor with re-signed replay, live Zod/Vitest codegen previewer, and endpoint latency chart |
 
 ## Quickstart
 
@@ -93,7 +93,14 @@ The exact captured bytes are re-signed with `--secret` at the current timestamp 
 pnpm dev:console
 ```
 
-The console reads captures from `hookloom listen` or `hookloom connect` through a same-origin proxy to `http://127.0.0.1:4242/api/captures`; set `HOOKLOOM_API` to use another address. Without a running CLI it shows demo data.
+The console talks to `hookloom listen` or `hookloom connect` through a same-origin proxy to `http://127.0.0.1:4242`; set `HOOKLOOM_API` to use another address. Without a running CLI it shows demo data.
+
+Select a capture to edit its body and replay it at your local handler:
+
+- **Re-sign with the dev secret** computes a valid signature over the edited bytes, dated now. The CLI signs with its own `--secret`, which never reaches the browser.
+- **Keep the captured signature** sends the original headers, so your handler should reject the edited body.
+
+The editor shows what changed, whether the request went out with a valid signature, and how the handler answered. Replays go only to loopback addresses or the `connect --forward` origin, and are not added to the capture vault. The API is specified in [docs/design.md](docs/design.md#8-edit-re-sign-and-replay).
 
 ## Schema & Vitest regression codegen
 

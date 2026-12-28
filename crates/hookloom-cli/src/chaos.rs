@@ -160,7 +160,7 @@ pub fn resolve_target(target: &Uri, recorded_path: Option<&str>) -> Uri {
 /// timestamp when a secret is configured and the provider is known. A Standard Webhooks / Svix
 /// message ID is kept so duplicates stay recognizable to the target's dedupe logic; for Linear,
 /// whose timestamp is signed inside the body, only that number is rewritten.
-fn replay_request(
+pub fn replay_request(
     source: &CapturedDelivery,
     secret: Option<&str>,
     timestamp_sec: i64,

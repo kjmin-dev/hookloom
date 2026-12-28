@@ -11,6 +11,7 @@ import {
   type CaptureRecord,
 } from './captures.js';
 import { DEMO_CAPTURES } from './demo.js';
+import { ReplayEditor } from './ReplayEditor.js';
 
 /** Served by `hookloom listen` / `hookloom connect`; the Vite dev server proxies it same-origin. */
 const CAPTURES_URL = '/api/captures?limit=200';
@@ -96,10 +97,15 @@ export function App() {
   const [activeTab, setActiveTab] = useState<'zod' | 'vitest'>('zod');
   const [chaosCopies, setChaosCopies] = useState(8);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  /** Unsent edits by capture ID, kept while another capture is selected or the feed reconnects. */
+  const [drafts, setDrafts] = useState<Readonly<Record<string, string>>>({});
   const chartHostRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<{ chart: ChartApi; series: SeriesApi<'histogram'> } | null>(null);
 
-  const selected = captures.find((c) => c.id === selectedId) ?? captures[0] ?? null;
+  // Follow the newest capture until one is picked, then never switch to another on our own: the
+  // editor would silently replay the wrong one.
+  const selected =
+    (selectedId === null ? captures[0] : captures.find((c) => c.id === selectedId)) ?? null;
   const focus = useMemo(() => dominantEvent(captures), [captures]);
   const focusCaptures = useMemo(
     () =>
@@ -127,6 +133,12 @@ export function App() {
   }, [focus, focusCaptures]);
 
   const points = useMemo(() => latencyPoints(captures), [captures]);
+  const changeDraft = (id: string, draft: string | null) => {
+    setSelectedId(id);
+    setDrafts(({ [id]: _previous, ...others }) =>
+      draft === null ? others : { ...others, [id]: draft },
+    );
+  };
   const chaosCommand = selected ? chaosRunCommand(selected.id, chaosCopies) : null;
 
   useEffect(() => {
@@ -194,6 +206,16 @@ export function App() {
         <div ref={chartHostRef} className="h-[180px] w-full overflow-hidden rounded-lg" />
       </section>
 
+      {selected && (
+        <ReplayEditor
+          capture={selected}
+          draft={drafts[selected.id] ?? null}
+          onDraftChange={(draft) => changeDraft(selected.id, draft)}
+          onEngage={() => setSelectedId(selected.id)}
+          live={feed.source === 'live'}
+        />
+      )}
+
       <div className="grid gap-6 lg:grid-cols-2">
         <section className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
           <h2 className="text-sm font-medium text-zinc-300">Captured Raw-Byte Deliveries</h2>
@@ -234,10 +256,10 @@ export function App() {
               </button>
             ))}
           </div>
-          {selected && (
-            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-zinc-950 p-3 font-mono text-xs text-zinc-300">
-              {selected.rawBody}
-            </pre>
+          {selectedId !== null && !selected && (
+            <p className="text-sm text-amber-300">
+              The selected capture ({selectedId}) is not in the current list. Pick another one.
+            </p>
           )}
           {chaosCommand && (
             <div className="space-y-1">

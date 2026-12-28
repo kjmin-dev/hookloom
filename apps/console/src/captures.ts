@@ -26,6 +26,8 @@ export interface CaptureRecord {
   readonly headers: Readonly<Record<string, string>>;
   /** Exact captured bytes, decoded as UTF-8 for display; never re-serialized. */
   readonly rawBody: string;
+  /** Whether `rawBody` encodes back to exactly the captured bytes, so an edit of it is faithful. */
+  readonly bodyIsText: boolean;
   /** `JSON.parse(rawBody)` when it is a JSON object, for schema inference only. */
   readonly payload: Readonly<Record<string, unknown>> | null;
 }
@@ -47,7 +49,7 @@ const PROVIDERS: readonly ProviderName[] = [
   'unknown',
 ];
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
@@ -55,13 +57,23 @@ function isProvider(value: unknown): value is ProviderName {
   return PROVIDERS.some((p) => p === value);
 }
 
-function optionalNumber(value: unknown): number | null {
+export function optionalNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 export function decodeBase64Utf8(b64: string): string {
   const bytes = Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0));
   return new TextDecoder().decode(bytes);
+}
+
+export function encodeBase64Utf8(text: string): string {
+  const chunk = 0x8000;
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunk));
+  }
+  return btoa(binary);
 }
 
 export function parsePayload(rawBody: string): Readonly<Record<string, unknown>> | null {
@@ -151,6 +163,7 @@ function parseCapture(value: unknown): CaptureRecord | null {
     durationMs: optionalNumber(value['target_duration_ms']),
     headers,
     rawBody,
+    bodyIsText: encodeBase64Utf8(rawBody) === rawB64,
     payload,
   };
 }

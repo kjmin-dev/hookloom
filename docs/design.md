@@ -121,7 +121,35 @@ Every mode also fails on transport errors (unreachable or `--timeout-sec` exceed
 
 `crates/hookloom-cli/tests/simulate_cli.rs` runs every scenario through the real binary against a handler that verifies each provider's signature with a 60 s window and checks that it received exactly the dry-run bytes in order, then feeds a recorded Stripe chain into `chaos run`.
 
-## 8. Measurement gates
+## 8. Edit, re-sign and replay
+
+The console edits one captured body and replays it at a local handler, either re-signed or with the captured signature. The CLI does the signing and the sending, through the same address that serves `GET /api/captures`:
+
+| Request            | Purpose                                                                                                               |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/replay`  | `default_target` (the `connect --forward` URL, `null` for `listen`) and `has_secret`; the secret itself is never sent |
+| `POST /api/replay` | Sends one replay and returns what went out and what came back                                                         |
+
+`POST` body fields:
+
+| Field             | Meaning                                                                                                                        |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `delivery_id`     | The capture to replay                                                                                                          |
+| `signature`       | `resign`: sign the outgoing bytes with the dev secret at the current time. `preserve`: send the captured headers as they are   |
+| `body_base64`     | The edited bytes. Omitted, the captured bytes are sent                                                                         |
+| `target`          | Defaults to `--forward`. An origin alone keeps the captured path, as in `chaos run`                                            |
+| `new_delivery_id` | With `resign`, replaces the provider's delivery-ID header (`X-GitHub-Delivery`, `svix-id`, …) so a deduping handler runs again |
+| `secret`          | Signing secret for this request only; defaults to `--secret`                                                                   |
+
+- **The result states the signature's validity.** The CLI verifies its own outgoing request with `verify_webhook` and returns `signature_status` (`valid`, `invalid`, or `unchecked` without a secret or known provider) and the reason. A `preserve` replay of an old capture fails on its timestamp before its digest, and the reason shows which one was tested.
+- **Edits are byte-exact.** The console sends an edited body as the UTF-8 bytes of the text, and nothing at all when the text matches the capture. A body that does not survive decoding and re-encoding can be replayed but not edited, `\r\n` endings that a text area removes are restored, and _Indent_ / _Compact_ change only whitespace between tokens (`JSON.stringify` would rewrite numbers, escapes and duplicate keys). For Linear, re-signing also updates the digits of the signed `webhookTimestamp`.
+- **Nothing is recorded.** The vault, and the schemas generated from it, hold only deliveries that were received.
+- **Who may call it.** Both API paths require a loopback peer address and a loopback `Host`, and refuse requests that carry forwarding headers (`X-Forwarded-For`, `Forwarded`, `CF-Connecting-IP`), because a public tunnel in front of the wiretap also connects from loopback. `POST` also requires `Content-Type: application/json` and, when `Origin` is present, an `Origin` equal to `Host`, so another web page cannot trigger a replay.
+- **Where it may send.** Only loopback targets (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`) and the `--forward` origin.
+
+`crates/hookloom-cli/tests/replay_cli.rs` captures one signed delivery per provider with the real `hookloom listen`, edits it through this API, and checks that a verifying handler accepts the re-signed bytes and rejects the preserved signature.
+
+## 9. Measurement gates
 
 | Gate                                        | Workload                                     | Target                             | Status                                                                                                                                |
 | ------------------------------------------- | -------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
