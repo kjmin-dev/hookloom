@@ -1,0 +1,539 @@
+//! Milestone 6 exit criteria: `hookloom ci-gate` (the real binary) boots a server from a shell
+//! command, passes an idempotent and verifying handler for every provider, and exits 3 when the
+//! route regresses on idempotency, event order or signature checks.
+//!
+//! The server under test is this test binary: `--target` re-runs it with [`fixture_server`]
+//! selected and `FIXTURE` naming the behavior, so the gate supervises a real process.
+#![cfg(unix)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::convert::Infallible;
+use std::io::Write as _;
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use hookloom_core::{Provider, verify_webhook};
+use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt as _, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use serde_json::Value;
+use tokio::net::TcpListener;
+
+/// Opens the race window that concurrent duplicates fall into.
+const SIDE_EFFECT: Duration = Duration::from_millis(20);
+
+#[derive(Default)]
+struct State {
+    orders: Mutex<HashMap<String, usize>>,
+    customers: Mutex<BTreeSet<String>>,
+    created: Mutex<usize>,
+}
+
+fn now_sec() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn reply(status: StatusCode, body: String) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::from(body)));
+    *response.status_mut() = status;
+    response
+}
+
+/// What a handler for `provider` dedupes on: the delivery-ID header, or the ID in the body.
+fn event_key(provider: Provider, headers: &BTreeMap<String, String>, event: &Value) -> String {
+    provider
+        .delivery_id_header()
+        .and_then(|name| headers.get(name).cloned())
+        .or_else(|| event["id"].as_str().map(str::to_owned))
+        .or_else(|| event["event_id"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{}:{}", event["type"], event["data"]["conversation_id"]))
+}
+
+async fn handle(fixture: &str, state: &State, req: Request<Incoming>) -> Response<Full<Bytes>> {
+    let Some(provider) = req
+        .uri()
+        .path()
+        .strip_prefix("/webhooks/")
+        .and_then(Provider::parse)
+    else {
+        return reply(StatusCode::NOT_FOUND, "no route".to_owned());
+    };
+    let headers: BTreeMap<String, String> = req
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_owned())))
+        .collect();
+    let raw = req.into_body().collect().await.expect("body").to_bytes();
+    let secret = std::env::var(format!(
+        "{}_WEBHOOK_SECRET",
+        provider.as_str().to_uppercase()
+    ))
+    .expect("the gate passes the secret");
+
+    let signed = provider
+        .signature_headers()
+        .iter()
+        .any(|name| headers.contains_key(*name));
+    let tolerance = if fixture == "accepts-expired" {
+        i64::MAX / 4_000
+    } else {
+        300
+    };
+    let trusted = match fixture {
+        "accepts-anything" => true,
+        "accepts-unsigned" if !signed => true,
+        // Verifies a re-serialized body instead of the received bytes.
+        "reserializes" => {
+            let value: Value = serde_json::from_slice(&raw).expect("json");
+            let pretty = serde_json::to_vec_pretty(&value).expect("json");
+            verify_webhook(provider, &secret, &headers, &pretty, now_sec(), 300).is_ok()
+        }
+        _ => verify_webhook(provider, &secret, &headers, &raw, now_sec(), tolerance).is_ok(),
+    };
+    if !trusted {
+        return reply(StatusCode::UNAUTHORIZED, "bad signature".to_owned());
+    }
+
+    let event: Value = serde_json::from_slice(&raw).expect("json");
+    let key = event_key(provider, &headers, &event);
+    let object = &event["data"]["object"];
+    if fixture == "needs-customer-first" {
+        let customer = object["customer"].as_str().or(object["id"].as_str());
+        let customer = customer.unwrap_or_default().to_owned();
+        let mut customers = state.customers.lock().expect("customers");
+        if event["type"] == "customer.created" {
+            customers.insert(customer);
+        } else if !customers.contains(&customer) {
+            return reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("customer {customer} not found"),
+            );
+        }
+    }
+    let create_order = || {
+        let mut created = state.created.lock().expect("created");
+        *created += 1;
+        if let Ok(path) = std::env::var("FIXTURE_LEDGER") {
+            let mut ledger = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .expect("ledger");
+            writeln!(ledger, "{key}").expect("ledger line");
+        }
+        *created
+    };
+    match fixture {
+        "duplicates" => {
+            tokio::time::sleep(SIDE_EFFECT).await;
+            reply(StatusCode::OK, format!("{{\"order\":{}}}", create_order()))
+        }
+        // Writes once per copy but always gives the same answer, like most Stripe examples.
+        "silent-duplicates" => {
+            create_order();
+            reply(StatusCode::OK, "{\"received\":true}".to_owned())
+        }
+        // Check-then-insert: concurrent copies pass the check together.
+        "racy" => {
+            let known = state.orders.lock().expect("orders").contains_key(&key);
+            if !known {
+                tokio::time::sleep(SIDE_EFFECT).await;
+                if state
+                    .orders
+                    .lock()
+                    .expect("orders")
+                    .insert(key, 1)
+                    .is_some()
+                {
+                    return reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "UNIQUE constraint failed".to_owned(),
+                    );
+                }
+            }
+            reply(StatusCode::OK, "{\"ok\":true}".to_owned())
+        }
+        _ => {
+            let mut orders = state.orders.lock().expect("orders");
+            let order = *orders.entry(key.clone()).or_insert_with(create_order);
+            reply(StatusCode::OK, format!("{{\"order\":{order}}}"))
+        }
+    }
+}
+
+/// Not a test: the server process that `--target` starts.
+#[test]
+#[ignore = "started by the gate as the server under test"]
+fn fixture_server() {
+    let Ok(fixture) = std::env::var("FIXTURE") else {
+        return;
+    };
+    let port: u16 = std::env::var("FIXTURE_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .expect("FIXTURE_PORT");
+    println!("fixture `{fixture}` booting");
+    if fixture == "crashes" {
+        eprintln!("Error: DATABASE_URL is not set");
+        std::process::exit(9);
+    }
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    runtime.block_on(async move {
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
+        let state = Arc::new(State::default());
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let (state, fixture) = (Arc::clone(&state), fixture.clone());
+            tokio::spawn(async move {
+                let svc = service_fn(move |req| {
+                    let (state, fixture) = (Arc::clone(&state), fixture.clone());
+                    async move { Ok::<_, Infallible>(handle(&fixture, &state, req).await) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+}
+
+/// A free port no other test in this process gets. It stays below the ephemeral range, from which
+/// the system could hand it to an outgoing connection before the server binds it.
+fn free_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 20_000 + (std::process::id() % 100) as u16 * 100;
+    loop {
+        let port = base + NEXT.fetch_add(1, Ordering::Relaxed);
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// The command a user would pass as `--target`. The trailing `:` keeps the shell from replacing
+/// itself with the server, so the server is a grandchild of the gate, as with `npm start`.
+fn server_command(fixture: &str, port: u16) -> String {
+    let exe = std::env::current_exe().expect("test binary");
+    format!(
+        "FIXTURE={fixture} FIXTURE_PORT={port} '{}' --ignored --exact fixture_server --nocapture; status=$?; : ; exit $status",
+        exe.display()
+    )
+}
+
+struct Run {
+    code: Option<i32>,
+    report: Value,
+    stderr: String,
+}
+
+impl Run {
+    fn check(&self, name: &str) -> &Value {
+        self.report["checks"]
+            .as_array()
+            .and_then(|checks| checks.iter().find(|c| c["check"] == name))
+            .unwrap_or_else(|| panic!("no check `{name}`: {}\n{}", self.report, self.stderr))
+    }
+
+    fn failed(&self) -> Vec<&str> {
+        self.report["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .filter(|c| c["status"] == "failed")
+            .filter_map(|c| c["check"].as_str())
+            .collect()
+    }
+
+    fn kinds(&self, name: &str) -> BTreeSet<&str> {
+        self.check(name)["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .filter_map(|f| f["kind"].as_str())
+            .collect()
+    }
+}
+
+fn gate_command(command: &str, provider: Provider, port: u16) -> Command {
+    let mut gate = Command::new(env!("CARGO_BIN_EXE_hookloom"));
+    gate.args(["ci-gate", "--json", "--copies", "4", "--provider"])
+        .arg(provider.as_str())
+        .arg("--url")
+        .arg(format!(
+            "http://127.0.0.1:{port}/webhooks/{}",
+            provider.as_str()
+        ))
+        .args(["--target", command])
+        .env_remove("HOOKLOOM_WEBHOOK_SECRET")
+        .env_remove("STRIPE_WEBHOOK_SECRET");
+    gate
+}
+
+fn finish(mut gate: Command) -> Run {
+    let output = gate.output().expect("run hookloom");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    Run {
+        code: output.status.code(),
+        report: serde_json::from_slice(&output.stdout).unwrap_or(Value::Null),
+        stderr,
+    }
+}
+
+fn run_fixture(fixture: &str, extra: &[&str]) -> Run {
+    let port = free_port();
+    let mut gate = gate_command(&server_command(fixture, port), Provider::Stripe, port);
+    gate.args(["--scenario", "subscription-lifecycle"])
+        .args(extra);
+    finish(gate)
+}
+
+fn is_listening(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+}
+
+#[test]
+fn a_correct_handler_passes_for_every_provider() {
+    let runs: Vec<_> = Provider::ALL
+        .into_iter()
+        .map(|provider| {
+            std::thread::spawn(move || {
+                let port = free_port();
+                let run = finish(gate_command(
+                    &server_command("correct", port),
+                    provider,
+                    port,
+                ));
+                (provider, port, run)
+            })
+        })
+        .collect();
+    for run in runs {
+        let (provider, port, run) = run.join().expect("gate thread");
+        let name = provider.as_str();
+        assert_eq!(run.code, Some(0), "{name}: {}\n{}", run.report, run.stderr);
+        assert_eq!(run.report["passed"], true, "{name}");
+        assert_eq!(run.report["secret_source"], "built-in test secret");
+        let expired = if matches!(provider, Provider::Github | Provider::Shopify) {
+            "skipped"
+        } else {
+            "passed"
+        };
+        assert_eq!(run.check("expired-timestamp")["status"], expired, "{name}");
+        for check in [
+            "baseline",
+            "duplicate-storm",
+            "out-of-order",
+            "tampered-body",
+            "missing-signature",
+        ] {
+            assert_eq!(run.check(check)["status"], "passed", "{name} {check}");
+        }
+        assert!(!is_listening(port), "{name}: the server is still running");
+    }
+}
+
+#[test]
+fn each_regression_fails_exactly_the_check_that_covers_it() {
+    let cases: [(&str, &[&str], &[&str]); 7] = [
+        ("duplicates", &["duplicate-storm"], &["body_divergence"]),
+        (
+            "racy",
+            &["duplicate-storm"],
+            &["body_divergence", "server_error", "status_divergence"],
+        ),
+        ("needs-customer-first", &["out-of-order"], &["server_error"]),
+        (
+            "accepts-expired",
+            &["expired-timestamp"],
+            &["accepted_expired_signature"],
+        ),
+        (
+            "accepts-unsigned",
+            &["missing-signature"],
+            &["accepted_unsigned"],
+        ),
+        // Pretty-printing hides the extra space, so the forged bytes verify.
+        (
+            "reserializes",
+            &["tampered-body"],
+            &["accepted_tampered_body"],
+        ),
+        (
+            "accepts-anything",
+            &["expired-timestamp", "tampered-body", "missing-signature"],
+            &["accepted_expired_signature"],
+        ),
+    ];
+    let runs: Vec<_> = cases
+        .into_iter()
+        .map(|case| (case, std::thread::spawn(move || run_fixture(case.0, &[]))))
+        .collect();
+    for ((fixture, checks, kinds), run) in runs {
+        let run = run.join().expect("gate thread");
+        assert_eq!(
+            run.code,
+            Some(3),
+            "{fixture}: {}\n{}",
+            run.report,
+            run.stderr
+        );
+        assert_eq!(run.failed(), checks, "{fixture}: {}", run.stderr);
+        assert_eq!(
+            run.kinds(checks[0]),
+            kinds.iter().copied().collect(),
+            "{fixture}"
+        );
+        assert!(
+            run.stderr.contains(&format!("fixture `{fixture}` booting")),
+            "a failure shows the server's output: {}",
+            run.stderr
+        );
+    }
+
+    // A known limitation can be left out without hiding the others.
+    let skipped = run_fixture("needs-customer-first", &["--skip", "out-of-order"]);
+    assert_eq!(skipped.code, Some(0), "{}", skipped.stderr);
+    assert_eq!(skipped.check("out-of-order")["status"], "skipped");
+}
+
+#[test]
+fn an_assertion_catches_duplicate_writes_that_responses_hide() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gate = |fixture: &str, ledger: &Path, assert: bool| {
+        let port = free_port();
+        let mut gate = gate_command(&server_command(fixture, port), Provider::Stripe, port);
+        gate.env("FIXTURE_LEDGER", ledger);
+        if assert {
+            gate.args([
+                "--assert",
+                r#"dupes=$(sort "$FIXTURE_LEDGER" | uniq -d | wc -l); echo "$dupes duplicated events"; test "$dupes" -eq 0"#,
+            ]);
+        }
+        finish(gate)
+    };
+
+    let blind = gate("silent-duplicates", &dir.path().join("a"), false);
+    assert_eq!(blind.code, Some(0), "responses alone look idempotent");
+    assert!(blind.stderr.contains("--assert"), "{}", blind.stderr);
+
+    let caught = gate("silent-duplicates", &dir.path().join("b"), true);
+    assert_eq!(caught.code, Some(3), "{}", caught.stderr);
+    assert_eq!(caught.failed(), ["assert"]);
+    assert_eq!(caught.kinds("assert"), BTreeSet::from(["assertion_failed"]));
+    assert!(
+        caught.stderr.contains("duplicated events"),
+        "{}",
+        caught.stderr
+    );
+
+    let clean = gate("correct", &dir.path().join("c"), true);
+    assert_eq!(clean.code, Some(0), "{}", clean.stderr);
+    assert_eq!(clean.check("assert")["status"], "passed");
+}
+
+#[test]
+fn a_rejecting_route_fails_the_baseline_and_skips_the_rest() {
+    let port = free_port();
+    let mut gate = gate_command(&server_command("correct", port), Provider::Stripe, port);
+    // The server reads STRIPE_WEBHOOK_SECRET, but the gate is told to set another variable.
+    gate.env("STRIPE_WEBHOOK_SECRET", "whsec_the_real_one")
+        .args(["--secret-env", "PAYMENTS_SECRET", "--assert", "exit 1"]);
+    let run = finish(gate);
+    assert_eq!(run.code, Some(3), "{}", run.stderr);
+    assert_eq!(run.failed(), ["baseline"]);
+    assert_eq!(run.check("duplicate-storm")["status"], "skipped");
+    assert_eq!(run.check("assert")["status"], "skipped");
+    assert!(run.stderr.contains("PAYMENTS_SECRET"), "{}", run.stderr);
+
+    // With the default variable, the gate signs with the secret the server already has.
+    let port = free_port();
+    let mut gate = gate_command(&server_command("correct", port), Provider::Stripe, port);
+    gate.env("STRIPE_WEBHOOK_SECRET", "whsec_the_real_one");
+    let run = finish(gate);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        run.report["secret_source"],
+        "STRIPE_WEBHOOK_SECRET from the environment"
+    );
+    let printed = format!("{}{}", run.report, run.stderr);
+    assert!(!printed.contains("whsec_the_real_one"), "{printed}");
+}
+
+#[test]
+fn a_gate_that_cannot_run_exits_1_and_says_why() {
+    let run = run_fixture("crashes", &[]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(run.stderr.contains("exit status: 9"), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("DATABASE_URL is not set"),
+        "{}",
+        run.stderr
+    );
+
+    let port = free_port();
+    let mut gate = gate_command("sleep 30", Provider::Stripe, port);
+    gate.args(["--ready-timeout-sec", "1"]);
+    let started = Instant::now();
+    let run = finish(gate);
+    assert_eq!(run.code, Some(1));
+    assert!(run.stderr.contains("within 1 s"), "{}", run.stderr);
+    assert!(started.elapsed() < Duration::from_secs(8), "did not hang");
+
+    // Another server on the port would be tested instead of the user's.
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = busy.local_addr().expect("addr").port();
+    let run = finish(gate_command("true", Provider::Stripe, port));
+    assert_eq!(run.code, Some(1));
+    assert!(run.stderr.contains("already accepts"), "{}", run.stderr);
+
+    let run = finish(gate_command(
+        "http://localhost:3000",
+        Provider::Stripe,
+        port,
+    ));
+    assert_eq!(run.code, Some(1));
+    assert!(run.stderr.contains("--url"), "{}", run.stderr);
+    let mut gate = gate_command("true", Provider::Stripe, free_port());
+    gate.args(["--scenario", "nope"]);
+    let run = finish(gate);
+    assert_eq!(run.code, Some(1));
+    assert!(run.stderr.contains("payment-failure"), "{}", run.stderr);
+}
+
+/// A canceled CI job sends SIGTERM to the gate only; the server must not outlive it.
+#[test]
+fn an_interrupted_gate_stops_the_server_it_started() {
+    let port = free_port();
+    let mut gate = gate_command(&server_command("correct", port), Provider::Stripe, port);
+    // Keeps the gate busy after the checks, while the server is up.
+    gate.args(["--assert", "sleep 30"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut gate = gate.spawn().expect("spawn gate");
+    let wait_for = |what: &str, ready: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait_for("the server to start", &|| is_listening(port));
+    let killed = Command::new("sh")
+        .args(["-c", &format!("kill -TERM {}", gate.id())])
+        .status()
+        .expect("kill");
+    assert!(killed.success());
+    wait_for("the server to stop", &|| !is_listening(port));
+    assert_eq!(gate.wait().expect("gate exit").code(), Some(1));
+}

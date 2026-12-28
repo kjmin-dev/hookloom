@@ -1,7 +1,9 @@
 mod api;
 mod chaos;
+mod ci_gate;
 mod outbound;
 mod replay;
+mod server_process;
 mod simulate;
 mod tunnel;
 
@@ -39,7 +41,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Sign a JSON payload string for a provider (`stripe`, `paddle`, `github`, `standard_webhooks`).
+    /// Sign a JSON payload string for a provider and print the signature headers.
     Sign {
         #[arg(long)]
         provider: String,
@@ -106,6 +108,61 @@ enum Command {
         /// Per-request timeout in seconds.
         #[arg(long, default_value_t = 10)]
         timeout_sec: u64,
+    },
+    /// Start your server and fail when its webhook route is not idempotent or accepts forgeries.
+    ///
+    /// Fires simulated provider chains: valid in order, as concurrent duplicates, shuffled, expired,
+    /// tampered with, and unsigned. Exits 0 when every check passed, 3 when the server produced
+    /// findings, and 1 when the gate itself could not run.
+    CiGate {
+        /// Shell command that starts your server, e.g. `npm start`.
+        #[arg(long, value_name = "COMMAND")]
+        target: String,
+        /// stripe, paddle, github, `standard_webhooks`, clerk, linear, shopify or elevenlabs.
+        #[arg(long)]
+        provider: String,
+        /// Webhook route. Defaults to `http://localhost:3000/webhooks/<provider>`.
+        #[arg(long)]
+        url: Option<String>,
+        /// Provider scenario to fire (repeatable). Defaults to all of them; see `simulate --list`.
+        #[arg(long = "scenario", value_name = "NAME")]
+        scenarios: Vec<String>,
+        /// Signing secret. Defaults to the value your server already has in `--secret-env`, or a
+        /// built-in test secret.
+        #[arg(long, env = "HOOKLOOM_WEBHOOK_SECRET", hide_env_values = true)]
+        secret: Option<String>,
+        /// Variable your server reads the signing secret from (repeatable). The gate sets it.
+        /// Defaults to `<PROVIDER>_WEBHOOK_SECRET`, e.g. `STRIPE_WEBHOOK_SECRET`.
+        #[arg(long, value_name = "NAME")]
+        secret_env: Vec<String>,
+        /// Concurrent copies of each event in the duplicate storm.
+        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(2..=256))]
+        copies: u32,
+        /// Seed for the shuffled order. Event IDs are new in every run.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Check to leave out (repeatable).
+        #[arg(long, value_enum, value_name = "CHECK")]
+        skip: Vec<ci_gate::SkippableCheck>,
+        /// Shell command to run after the checks, while the server is still up. A non-zero exit
+        /// fails the gate. Use it to look for duplicate rows, which responses cannot reveal.
+        #[arg(long, value_name = "COMMAND")]
+        assert: Option<String>,
+        /// Compare only status codes across copies, not response bodies.
+        #[arg(long)]
+        status_only: bool,
+        /// PEM file with extra CA certificates to trust for an `https://` URL.
+        #[arg(long)]
+        ca: Option<PathBuf>,
+        /// Seconds to wait for the server to accept connections.
+        #[arg(long, default_value_t = 60)]
+        ready_timeout_sec: u64,
+        /// Per-request timeout in seconds.
+        #[arg(long, default_value_t = 10)]
+        timeout_sec: u64,
+        /// Print the full report as JSON on stdout (the summary goes to stderr).
+        #[arg(long)]
+        json: bool,
     },
     /// Seed a SQLite capture vault with signed demo webhook deliveries.
     Seed { db: PathBuf },
@@ -263,7 +320,8 @@ impl ChaosPlanArgs {
 
 fn parse_provider(raw: &str) -> Result<Provider, String> {
     Provider::parse(raw).ok_or_else(|| {
-        format!("unknown provider `{raw}` (expected stripe, paddle, github, standard_webhooks)")
+        let known = Provider::ALL.map(Provider::as_str).join(", ");
+        format!("unknown provider `{raw}` (expected {known})")
     })
 }
 
@@ -445,6 +503,65 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             if !report.passed() {
                 return Ok(ExitCode::from(simulate::EXIT_REJECTED));
+            }
+        }
+        Command::CiGate {
+            target,
+            provider,
+            url,
+            scenarios,
+            secret,
+            mut secret_env,
+            copies,
+            seed,
+            skip,
+            assert,
+            status_only,
+            ca,
+            ready_timeout_sec,
+            timeout_sec,
+            json,
+        } => {
+            if outbound::parse_target_url(&target).is_ok() {
+                return Err(
+                    "--target is the command that starts your server; pass the webhook route as --url"
+                        .into(),
+                );
+            }
+            let provider = parse_provider(&provider)?;
+            let url = url
+                .unwrap_or_else(|| format!("http://localhost:3000/webhooks/{}", provider.as_str()));
+            if secret_env.is_empty() {
+                secret_env.push(ci_gate::default_secret_env(provider));
+            }
+            let config = ci_gate::GateConfig {
+                command: target,
+                url: outbound::parse_target_url(&url)?,
+                provider,
+                scenarios,
+                secret: ci_gate::SecretSource::resolve(secret, &secret_env, |name| {
+                    std::env::var(name).ok()
+                }),
+                secret_env,
+                copies,
+                seed,
+                skip,
+                assert,
+                compare_bodies: !status_only,
+                ready_timeout: Duration::from_secs(ready_timeout_sec.max(1)),
+                timeout: Duration::from_secs(timeout_sec.max(1)),
+            };
+            let client = outbound::build_client(ca.as_deref())?;
+            let report = ci_gate::run_gate(&client, &config).await?;
+            let summary = ci_gate::render_report(&report, config.assert.is_some());
+            if json {
+                eprint!("{summary}");
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{summary}");
+            }
+            if !report.passed {
+                return Ok(ExitCode::from(ci_gate::EXIT_FINDINGS));
             }
         }
         Command::Seed { db } => {
