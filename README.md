@@ -97,7 +97,7 @@ cargo run -p hookloom -- chaos run --db hookloom.db \
   --mode duplicate-storm --copies 32 --secret whsec_...
 ```
 
-The exact captured bytes are re-signed with `--secret` at the current timestamp and released through a barrier, so all copies of an event arrive together. Responses are diffed per event: a 5xx, different statuses, or different bodies across copies (a new order ID per copy, for example) are findings, and the command exits `3`. Replays keep the captured HTTP method, and a `--target` that is only an origin (`http://localhost:3000`) sends each replay to the path it was originally delivered to. Other modes are `out-of-order`, `expired-timestamp` (fails if a 15-minute-old signature is accepted) and `latency-jitter`; `--json` prints the full report. Modes, findings and exit codes are specified in [docs/design.md](docs/design.md#6-chaos-replay-executor).
+The exact captured bytes are re-signed with `--secret` at the current timestamp and released through a barrier, so all copies of an event arrive together. Responses are diffed per event: a 5xx, different statuses, or different bodies across copies (a new order ID per copy, for example) are findings, and the command exits `3`. A handler that answers only the first copy differently, such as with `{"duplicate":true}` for the rest, gets a warning. Replays keep the captured HTTP method, and a `--target` that is only an origin (`http://localhost:3000`) sends each replay to the path it was originally delivered to. Other modes are `out-of-order`, `expired-timestamp` (fails if a 15-minute-old signature is accepted) and `latency-jitter`; `--json` prints the full report. Modes, findings and exit codes are specified in [docs/design.md](docs/design.md#6-chaos-replay-executor).
 
 ## Fail the build when a webhook route regresses
 
@@ -127,6 +127,8 @@ Responses alone cannot show a handler that writes twice and still answers `200`.
 
 ```yaml
 assert: node scripts/no-duplicate-payments.mjs
+# If a worker does the writing, say how to tell that it is done.
+settle: test "$(redis-cli llen webhooks)" = 0
 ```
 
 The same check runs anywhere:
