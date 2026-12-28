@@ -18,7 +18,7 @@
 | `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` CLI 및 로컬 HTTP 와이어탭 (`listen`, `connect`, `simulate`, `chaos plan`, `chaos run`, `sign`, `seed`) |
 | `packages/codegen`     | TypeScript 7.1 (`tsrs`)                             | `@hookloom/codegen` 다중 샘플 Zod 스키마 추론기 및 Vitest 멱등성 회귀 테스트 생성기                               |
 | `apps/relay-worker`    | Cloudflare Workers, Durable Objects, TypeScript 7.1 | 원클릭 셀프호스트 WebSocket 엣지 릴레이                                                                           |
-| `apps/console`         | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | 웹훅 캡처 보트, 실시간 Zod/Vitest 코드젠 프리뷰, 응답 지연 차트 콘솔                                              |
+| `apps/console`         | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | 웹훅 캡처 보트, 페이로드 편집·재서명 재전송, 실시간 Zod/Vitest 코드젠 프리뷰, 응답 지연 차트 콘솔                 |
 
 ## 시작하기
 
@@ -77,7 +77,20 @@ cargo run -p hookloom -- chaos run --db hookloom.db \
 
 캡처한 바이트를 그대로 두고 `--secret`으로 현재 시각 서명을 다시 만들어, 같은 이벤트의 사본들을 동시에 출발시킵니다. 이벤트별로 응답을 비교해서 5xx, 사본 간 응답 코드 차이, 응답 본문 차이(사본마다 새 주문 ID가 나오는 경우 등)가 있으면 발견 사항으로 보고하고 종료 코드 `3`으로 끝납니다. 재전송은 캡처된 HTTP 메서드를 유지하고, `--target`에 오리진만 주면(`http://localhost:3000`) 원래 전달된 경로로 보냅니다. 다른 모드로 `out-of-order`, `expired-timestamp`(15분 지난 서명을 받아들이면 실패), `latency-jitter`가 있고, `--json`은 전체 보고서를 출력합니다. 모드, 발견 사항, 종료 코드는 [설계 문서](docs/design.md#6-chaos-replay-executor)에 정리되어 있습니다.
 
-콘솔(`pnpm dev:console`)은 `hookloom listen` 또는 `hookloom connect`가 띄우는 `http://127.0.0.1:4242/api/captures`를 같은 출처 프록시로 읽습니다. 다른 주소는 `HOOKLOOM_API`로 지정하고, CLI가 실행 중이 아니면 데모 데이터를 보여줍니다.
+## 콘솔에서 페이로드를 고쳐 재전송하기
+
+```sh
+pnpm dev:console
+```
+
+콘솔은 `hookloom listen` 또는 `hookloom connect`가 띄우는 `http://127.0.0.1:4242`에 같은 출처 프록시로 연결합니다. 다른 주소는 `HOOKLOOM_API`로 지정하고, CLI가 실행 중이 아니면 데모 데이터를 보여줍니다.
+
+캡처를 선택하면 본문을 고쳐 로컬 핸들러로 재전송할 수 있습니다.
+
+- **개발용 시크릿으로 재서명:** 고친 바이트에 현재 시각으로 올바른 서명을 만듭니다. 서명은 CLI가 자신의 `--secret`으로 하며, 시크릿은 브라우저로 전달되지 않습니다.
+- **캡처된 서명 유지:** 원래 헤더를 그대로 보냅니다. 핸들러는 고친 본문을 거부해야 합니다.
+
+편집기는 바뀐 부분, 보낸 요청의 서명이 올바른지, 핸들러의 응답을 보여줍니다. 재전송은 루프백 주소나 `connect --forward`의 오리진으로만 나가고, 캡처 DB에는 기록되지 않습니다. API는 [설계 문서](docs/design.md#8-edit-re-sign-and-replay)에 정리되어 있습니다.
 
 ## 라이선스
 
