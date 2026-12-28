@@ -254,11 +254,11 @@ async fn an_app_that_does_not_answer_becomes_a_gateway_error() {
     // Without --secret nothing was checked, so nothing is marked as verified.
     assert!(!row.verified);
 
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let target = format!("http://{}", closed.local_addr().expect("addr"));
-    drop(closed);
+    // Nothing listens on port 1. A port that was just closed is not safe to use here: on macOS a
+    // process started by another test at that moment can inherit the listener and keep it open.
+    let target = "http://127.0.0.1:1";
     let down = dir.path().join("down.db");
-    let wiretap = spawn_wiretap(&down, &["--forward", &target]);
+    let wiretap = spawn_wiretap(&down, &["--forward", target]);
     let answer = send(&format!("{}/any", wiretap.base), "POST", &signed(SECRET)).await;
     assert_eq!(answer.status, 502);
     let text = String::from_utf8_lossy(&answer.body).into_owned();
@@ -270,10 +270,9 @@ async fn an_app_that_does_not_answer_becomes_a_gateway_error() {
 #[test]
 fn refuses_to_forward_to_itself() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|probe| probe.local_addr())
-        .expect("free port")
-        .port();
+    // Rarely the same in two runs, and below the ports that Linux (from 32768) and macOS (from
+    // 49152) hand to outgoing connections.
+    let port = 10_000 + std::process::id() % 10_000;
     let output = Command::new(env!("CARGO_BIN_EXE_hookloom"))
         .args(["listen", "--listen", &format!("127.0.0.1:{port}")])
         .args(["--forward", &format!("http://localhost:{port}/webhooks")])
