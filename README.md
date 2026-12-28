@@ -15,7 +15,7 @@ Hookloom captures exact raw webhook payload bytes before any JSON re-serializati
 | Path                   | Stack                                               | Purpose                                                                                                                      |
 | ---------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `crates/hookloom-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | Constant-time RFC 2104 HMAC signers/verifiers, `CaptureStore`, `TunnelEnvelope`, and seeded `ChaosPlanner`                   |
-| `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` single binary (`listen`, `connect`, `simulate`, `chaos plan`, `chaos run`, `ci-gate`, `sign`, `seed`)             |
+| `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` single binary (`listen`, `connect`, `simulate`, `chaos plan`, `chaos run`, `ci-gate`, `export`, `sign`, `seed`)   |
 | `packages/codegen`     | TypeScript 7.1 (`tsrs`)                             | `@hookloom/codegen` multi-sample JSON -> Zod schema compiler and Vitest idempotency suite generator                          |
 | `apps/relay-worker`    | Cloudflare Workers, Durable Objects, TypeScript 7.1 | Self-hostable edge relay: `/ingest/:endpointId` ingress, `/connect/:endpointId` token-gated CLI WebSocket                    |
 | `apps/console`         | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | Capture vault inspector, payload editor with re-signed replay, live Zod/Vitest codegen previewer, and endpoint latency chart |
@@ -75,6 +75,18 @@ cargo run -p hookloom -- simulate --list
 
 Each chain shares its customer, subscription, order or issue IDs across events, carries the provider's own metadata headers, and is signed over the exact bytes at timestamps one second apart ending now. Scenarios cover Stripe (`subscription-lifecycle`, `payment-failure`), Paddle, GitHub (`pull-request-lifecycle`), Standard Webhooks, Clerk (`user-lifecycle`), Linear (`issue-lifecycle`), Shopify (`order-lifecycle`) and ElevenLabs (`post-call`, `call-failure`). The command exits `3` if any delivery is not answered with a 2xx. `--dry-run` prints the signed requests, `--seed` and `--at` make the bytes reproducible, and `--db hookloom.db` records the chain so `chaos run` can replay it. Details are in [docs/design.md](docs/design.md#7-offline-provider-simulation).
 
+Make Stripe events match your backend, so that it finds the user and the price it looks up:
+
+```sh
+cargo run -p hookloom -- simulate stripe subscription-lifecycle \
+  --target http://localhost:3000/webhooks/stripe --secret whsec_dev \
+  --api-version 2025-02-24.acacia \
+  --id price=price_1Abc \
+  --set checkout.session.completed:data.object.client_reference_id=user_1
+```
+
+`--api-version` defaults to `2026-12-16.endive`. Use the version your SDK is pinned to: the Go and .NET SDKs reject events from another release train. For events the scenarios do not cover, send real ones with `--fixture events.json`, written by `stripe events list` or by `hookloom export` from your captures.
+
 ## Replay captures under chaos
 
 Replay what you captured at your handler and fail when it is not idempotent:
@@ -99,6 +111,17 @@ Add the gate to a GitHub Actions job, after your install and build steps:
 ```
 
 It starts your server and sends signed, simulated Stripe events to `http://localhost:3000/webhooks/stripe`: in order, as concurrent duplicates, out of order, expired, tampered with, and unsigned. The step fails when the route crashes, answers copies of one event differently, or accepts a forgery. Your server receives the signing secret as `STRIPE_WEBHOOK_SECRET`; set `url` and `secret-env` if yours differ. There is no tagged release yet, so pin a commit SHA instead of `main` to keep builds reproducible.
+
+If your handler looks up its own data, put that data into the events. All of these are optional, and one per line:
+
+```yaml
+api-version: 2025-02-24.acacia
+ids: price=price_1Abc
+set: |
+  checkout.session.completed:data.object.client_reference_id=user_1
+  customer.subscription.*:data.object.metadata.userId=user_1
+fixtures: test/fixtures/refund.json
+```
 
 Responses alone cannot show a handler that writes twice and still answers `200`. Give the gate a command that checks your data:
 
