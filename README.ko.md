@@ -65,6 +65,18 @@ cargo run -p hookloom -- simulate --list
 
 한 체인의 이벤트들은 같은 고객·구독·주문·이슈 ID를 공유하고, 프로바이더 고유 메타데이터 헤더를 달며, 현재 시각까지 1초 간격 타임스탬프로 원본 바이트에 서명됩니다. 시나리오는 Stripe(`subscription-lifecycle`, `payment-failure`), Paddle, GitHub(`pull-request-lifecycle`), Standard Webhooks, Clerk(`user-lifecycle`), Linear(`issue-lifecycle`), Shopify(`order-lifecycle`), ElevenLabs(`post-call`, `call-failure`)를 제공합니다. 2xx가 아닌 응답이 하나라도 있으면 종료 코드 `3`으로 끝납니다. `--dry-run`은 서명된 요청을 출력만 하고, `--seed`와 `--at`으로 바이트를 재현할 수 있으며, `--db hookloom.db`로 기록하면 `chaos run`으로 다시 재전송할 수 있습니다. 자세한 내용은 [설계 문서](docs/design.md#7-offline-provider-simulation)에 있습니다.
 
+핸들러가 조회하는 사용자와 가격을 찾을 수 있도록 Stripe 이벤트를 내 백엔드에 맞춥니다.
+
+```sh
+cargo run -p hookloom -- simulate stripe subscription-lifecycle \
+  --target http://localhost:3000/webhooks/stripe --secret whsec_dev \
+  --api-version 2025-02-24.acacia \
+  --id price=price_1Abc \
+  --set checkout.session.completed:data.object.client_reference_id=user_1
+```
+
+`--api-version`의 기본값은 `2026-12-16.endive`이며, SDK가 고정한 버전을 지정합니다. Go와 .NET SDK는 릴리스 계열이 다른 이벤트를 거부합니다. 시나리오에 없는 이벤트는 `stripe events list`나 `hookloom export`(내 캡처)로 만든 파일을 `--fixture events.json`으로 보냅니다.
+
 ## 캡처를 chaos 조건으로 재전송하기
 
 캡처한 웹훅을 핸들러에 다시 보내, 멱등하지 않으면 실패로 판정합니다.
@@ -89,6 +101,17 @@ GitHub Actions 작업에서 설치와 빌드 단계 뒤에 추가합니다.
 ```
 
 서버를 띄우고 `http://localhost:3000/webhooks/stripe`로 서명된 모의 Stripe 이벤트를 보냅니다. 순서대로, 동시 중복으로, 순서를 바꿔서, 만료된 서명으로, 변조해서, 서명 없이 보냅니다. 라우트가 5xx를 내거나, 같은 이벤트의 사본에 다르게 답하거나, 위조된 요청을 받아들이면 단계가 실패합니다. 서명 시크릿은 서버에 `STRIPE_WEBHOOK_SECRET`으로 전달되며, 주소나 변수 이름이 다르면 `url`과 `secret-env`로 지정합니다. 아직 태그된 릴리스가 없으므로, 빌드를 재현할 수 있게 하려면 `main` 대신 커밋 SHA로 고정합니다.
+
+핸들러가 자체 데이터를 조회한다면 그 데이터를 이벤트에 넣습니다. 모두 선택 사항이고, 한 줄에 하나씩 적습니다.
+
+```yaml
+api-version: 2025-02-24.acacia
+ids: price=price_1Abc
+set: |
+  checkout.session.completed:data.object.client_reference_id=user_1
+  customer.subscription.*:data.object.metadata.userId=user_1
+fixtures: test/fixtures/refund.json
+```
 
 두 번 기록하고도 `200`으로 답하는 핸들러는 응답만으로 찾을 수 없습니다. 데이터를 확인하는 명령을 함께 지정합니다.
 

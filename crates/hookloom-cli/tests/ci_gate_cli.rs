@@ -118,6 +118,12 @@ async fn handle(fixture: &str, state: &State, req: Request<Incoming>) -> Respons
             );
         }
     }
+    if fixture == "needs-user"
+        && event["type"] == "checkout.session.completed"
+        && object["client_reference_id"] != "user_1"
+    {
+        return reply(StatusCode::INTERNAL_SERVER_ERROR, "no such user".to_owned());
+    }
     let create_order = || {
         let mut created = state.created.lock().expect("created");
         *created += 1;
@@ -440,6 +446,61 @@ fn an_assertion_catches_duplicate_writes_that_responses_hide() {
     let clean = gate("correct", &dir.path().join("c"), true);
     assert_eq!(clean.code, Some(0), "{}", clean.stderr);
     assert_eq!(clean.check("assert")["status"], "passed");
+}
+
+/// A handler that looks up its own data accepts events that carry it.
+#[test]
+fn events_can_carry_the_data_the_handler_looks_up() {
+    let unknown = run_fixture("needs-user", &[]);
+    assert_eq!(unknown.code, Some(3), "{}", unknown.stderr);
+    assert_eq!(unknown.failed(), ["baseline"]);
+
+    let set = "checkout.session.completed:data.object.client_reference_id=user_1";
+    let known = run_fixture("needs-user", &["--set", set]);
+    assert_eq!(known.code, Some(0), "{}", known.stderr);
+
+    let typo = run_fixture("needs-user", &["--set", "checkout.completed:a=1"]);
+    assert_eq!(typo.code, Some(1), "{}", typo.stderr);
+    assert!(typo.stderr.contains("matches no event"), "{}", typo.stderr);
+
+    // Every check would be about the same subscription, which was handled long ago.
+    let pinned = run_fixture("correct", &["--id", "subscription=sub_1"]);
+    assert_eq!(pinned.code, Some(1), "{}", pinned.stderr);
+    assert!(pinned.stderr.contains("subscription"), "{}", pinned.stderr);
+    let pinned = run_fixture("correct", &["--id", "price=price_1"]);
+    assert_eq!(pinned.code, Some(0), "{}", pinned.stderr);
+}
+
+#[test]
+fn recorded_events_are_fired_with_new_ids_in_every_check() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (fixture, ledger) = (dir.path().join("refund.json"), dir.path().join("ledger"));
+    std::fs::write(
+        &fixture,
+        r#"[
+            {"id":"evt_1","type":"charge.refunded","data":{"object":{"id":"ch_1"}}},
+            {"id":"evt_2","type":"charge.dispute.created","data":{"object":{"id":"dp_1","charge":"ch_1"}}}
+        ]"#,
+    )
+    .expect("fixture");
+    let port = free_port();
+    let mut gate = gate_command(&server_command("correct", port), Provider::Stripe, port);
+    gate.env("FIXTURE_LEDGER", &ledger)
+        .arg("--fixture")
+        .arg(&fixture);
+    let run = finish(gate);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.report["scenarios"], serde_json::json!(["refund"]));
+
+    let handled = std::fs::read_to_string(&ledger).expect("ledger");
+    let distinct: BTreeSet<&str> = handled.lines().collect();
+    // Two events in the baseline, the storm, and both reorderings. None is handled twice.
+    assert_eq!((handled.lines().count(), distinct.len()), (8, 8));
+    assert!(
+        distinct
+            .iter()
+            .all(|id| id.starts_with("evt_") && id.len() > 20)
+    );
 }
 
 #[test]

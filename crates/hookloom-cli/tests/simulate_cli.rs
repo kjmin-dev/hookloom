@@ -312,3 +312,109 @@ async fn simulated_chains_feed_chaos_run() {
         counter.stderr
     );
 }
+
+fn dry_run_bodies(run: &Run) -> Vec<Value> {
+    run.stdout
+        .as_array()
+        .unwrap_or_else(|| panic!("no dry-run output: {}", run.stderr))
+        .iter()
+        .map(|d| serde_json::from_str(d["body"].as_str().expect("body")).expect("json"))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stripe_events_take_the_users_api_version_ids_and_fields() {
+    let base = ["simulate", "stripe", "subscription-lifecycle", "--dry-run"];
+    let with = |extra: &[&str]| {
+        hookloom(strings(
+            &[&base[..], &["--secret", DEV_SECRET], extra].concat(),
+        ))
+    };
+    let run = with(&[
+        "--api-version",
+        "2025-02-24.acacia",
+        "--id",
+        "price=price_pro",
+        "--set",
+        "checkout.session.completed:data.object.client_reference_id=user_1",
+        "--set",
+        "customer.subscription.*:data.object.metadata.seats=3",
+    ])
+    .await;
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let events = dry_run_bodies(&run);
+    assert!(
+        events
+            .iter()
+            .all(|e| e["api_version"] == "2025-02-24.acacia")
+    );
+    let object = |i: usize| &events[i]["data"]["object"];
+    assert_eq!(object(1)["client_reference_id"], "user_1");
+    assert_eq!(object(2)["metadata"], serde_json::json!({ "seats": 3 }));
+    assert_eq!(object(6)["metadata"], object(2)["metadata"]);
+    assert_eq!(object(5)["metadata"], serde_json::json!({}));
+    assert_eq!(object(5)["lines"]["data"][0]["price"]["id"], "price_pro");
+    assert_eq!(object(5)["subscription"], object(2)["id"]);
+
+    // An option that would silently do nothing is an error.
+    let typo = with(&["--set", "checkout.session.complete:livemode=true"]).await;
+    assert_eq!(typo.code, 1);
+    assert!(
+        typo.stderr.contains("matches no event") && typo.stderr.contains("invoice.paid"),
+        "{}",
+        typo.stderr
+    );
+    assert_eq!(with(&["--api-version", "latest"]).await.code, 2);
+    let paddle = hookloom(strings(&[
+        "simulate",
+        "paddle",
+        "subscription-lifecycle",
+        "--dry-run",
+        "--secret",
+        DEV_SECRET,
+        "--id",
+        "price=pri_1",
+    ]))
+    .await;
+    assert_eq!(paddle.code, 1);
+    assert!(paddle.stderr.contains("Stripe only"), "{}", paddle.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn captured_events_replay_from_an_exported_fixture() {
+    let (addr, receiver) = spawn_receiver().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault = dir.path().join("vault.db").display().to_string();
+    let target = format!("http://{addr}/hooks/stripe");
+    let send = |what: &[&str]| {
+        hookloom(strings(
+            &[
+                &["simulate", "stripe"],
+                what,
+                &["--secret", DEV_SECRET, "--target", &target],
+            ]
+            .concat(),
+        ))
+    };
+    let taken = || std::mem::take(&mut *receiver.verified.lock().expect("verified"));
+
+    let recorded = send(&["payment-failure", "--db", &vault]).await;
+    assert_eq!(recorded.code, 0, "{}", recorded.stderr);
+    let original = taken();
+    assert_eq!(original.len(), 5);
+
+    let export = hookloom(strings(&["export", "--db", &vault])).await;
+    assert_eq!(export.code, 0, "{}", export.stderr);
+    assert!(export.stderr.contains("customer data"), "{}", export.stderr);
+    let fixture = dir.path().join("dunning.json");
+    std::fs::write(&fixture, export.stdout.to_string()).expect("write fixture");
+
+    // The handler receives the recorded events byte for byte, under a new signature.
+    let path = fixture.display().to_string();
+    let replayed = send(&["--fixture", &path]).await;
+    assert_eq!(replayed.code, 0, "{}", replayed.stderr);
+    assert_eq!(taken(), original);
+
+    let both = send(&["payment-failure", "--fixture", &path]).await;
+    assert_eq!(both.code, 2, "{}", both.stderr);
+}

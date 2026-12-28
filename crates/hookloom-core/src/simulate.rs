@@ -2,11 +2,19 @@
 //! payloads (shared customer / subscription / order IDs, increasing timestamps) that are signed
 //! with a local dev secret and delivered in order.
 //!
-//! Output is deterministic for a given `(provider, scenario, seed, end_sec)`.
+//! Output is deterministic for a given provider, scenario and [`ScenarioOptions`].
+
+mod fixture;
+mod overrides;
+mod stripe;
 
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
+
+pub use fixture::Fixture;
+pub use overrides::{Override, check_overrides};
+pub use stripe::{ApiVersion, ObjectKind, PinnedId, StripeOptions};
 
 use crate::{HookloomError, Provider, sign_webhook};
 
@@ -117,6 +125,29 @@ pub enum SimulateError {
         scenario: String,
         available: String,
     },
+    #[error("invalid Stripe API version `{0}`; expected one like 2024-06-20 or 2026-12-16.endive")]
+    InvalidApiVersion(String),
+    #[error("invalid ID `{raw}`; expected NAME=ID, where NAME is one of {known}")]
+    InvalidPinnedId { raw: String, known: String },
+    #[error("invalid override `{raw}`: {reason}")]
+    InvalidOverride { raw: String, reason: String },
+    #[error("override `{raw}` matches no event; this run sends {sent}")]
+    UnmatchedOverride { raw: String, sent: String },
+    #[error("invalid fixture {name}: {reason}")]
+    InvalidFixture { name: String, reason: String },
+}
+
+/// What a chain is generated from, besides its provider and scenario.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScenarioOptions {
+    /// Seed for the generated IDs.
+    pub seed: u64,
+    /// Unix time of the last event.
+    pub end_sec: i64,
+    /// Used by Stripe chains only.
+    pub stripe: StripeOptions,
+    /// Applied to every event they match before it is signed.
+    pub overrides: Vec<Override>,
 }
 
 /// Builds the chain. Events are dated one second apart, the last at `end_sec`, so a chain sent
@@ -124,13 +155,22 @@ pub enum SimulateError {
 pub fn build_scenario(
     provider: Provider,
     scenario: &str,
-    seed: u64,
-    end_sec: i64,
+    options: &ScenarioOptions,
 ) -> Result<Vec<SimulatedEvent>, SimulateError> {
-    let mut ids = Ids::new(seed ^ fnv1a(provider.as_str()) ^ fnv1a(scenario).rotate_left(17));
+    let ScenarioOptions {
+        seed,
+        end_sec,
+        stripe: stripe_options,
+        overrides,
+    } = options;
+    let mut ids = Ids::new(*seed ^ fnv1a(provider.as_str()) ^ fnv1a(scenario).rotate_left(17));
     let specs = match (provider, scenario) {
-        (Provider::Stripe, "subscription-lifecycle") => stripe_subscription(&mut ids),
-        (Provider::Stripe, "payment-failure") => stripe_payment_failure(&mut ids),
+        (Provider::Stripe, "subscription-lifecycle") => {
+            stripe::subscription_lifecycle(&mut ids, stripe_options, *end_sec)
+        }
+        (Provider::Stripe, "payment-failure") => {
+            stripe::payment_failure(&mut ids, stripe_options, *end_sec)
+        }
         (Provider::Paddle, "subscription-lifecycle") => paddle_subscription(&mut ids),
         (Provider::Github, "pull-request-lifecycle") => github_pull_request(&mut ids),
         (Provider::StandardWebhooks, "subscription-lifecycle") => standard_subscription(&mut ids),
@@ -152,22 +192,31 @@ pub fn build_scenario(
     };
 
     let count = specs.len() as i64;
-    Ok(specs
+    specs
         .into_iter()
         .enumerate()
         .map(|(i, spec)| {
             let ts = end_sec - (count - 1 - i as i64);
             let msg_id = ids.prefixed("msg_", 27);
             let (headers, body) = (spec.render)(&mut ids, ts);
-            SimulatedEvent {
+            Ok(SimulatedEvent {
+                body: overrides::apply(overrides, provider, &spec.name, body)?,
                 name: spec.name,
                 timestamp_sec: ts,
                 msg_id,
                 headers,
-                body,
-            }
+            })
         })
-        .collect())
+        .collect()
+}
+
+/// `body` as `provider` formats it: Stripe pretty-prints, the others send compact JSON.
+fn provider_json(provider: Provider, body: &Value) -> Vec<u8> {
+    if provider == Provider::Stripe {
+        serde_json::to_vec_pretty(body).unwrap_or_default()
+    } else {
+        compact(body)
+    }
 }
 
 type Render = Box<dyn FnOnce(&mut Ids, i64) -> (BTreeMap<String, String>, Vec<u8>)>;
@@ -221,236 +270,6 @@ fn iso8601(ts: i64) -> String {
 
 fn iso8601_ms(ts: i64) -> String {
     iso8601(ts).replace('Z', ".000Z")
-}
-
-// ---------------------------------------------------------------- Stripe
-
-const STRIPE_API_VERSION: &str = "2025-10-29.clover";
-
-fn stripe_envelope(
-    ids: &mut Ids,
-    ts: i64,
-    kind: &str,
-    object: Value,
-) -> (BTreeMap<String, String>, Vec<u8>) {
-    let mut data = json!({ "object": null });
-    data["object"] = object;
-    stripe_event(ids, ts, kind, data)
-}
-
-fn stripe_event(
-    ids: &mut Ids,
-    ts: i64,
-    kind: &str,
-    data: Value,
-) -> (BTreeMap<String, String>, Vec<u8>) {
-    let mut event = json!({
-        "id": ids.prefixed("evt_", 24),
-        "object": "event",
-        "api_version": STRIPE_API_VERSION,
-        "created": ts,
-        "data": null,
-        "livemode": false,
-        "pending_webhooks": 1,
-        "request": { "id": null, "idempotency_key": null },
-        "type": kind,
-    });
-    event["data"] = data;
-    // Stripe delivers pretty-printed JSON; the signature covers these exact bytes.
-    let body = serde_json::to_vec_pretty(&event).unwrap_or_default();
-    (
-        headers(&[
-            ("content-type", "application/json; charset=utf-8".to_owned()),
-            (
-                "user-agent",
-                "Stripe/1.0 (+https://stripe.com/docs/webhooks)".to_owned(),
-            ),
-        ]),
-        body,
-    )
-}
-
-struct StripeIds {
-    customer: String,
-    subscription: String,
-    price: String,
-    product: String,
-    invoice: String,
-    payment_intent: String,
-    checkout: String,
-}
-
-impl StripeIds {
-    fn new(ids: &mut Ids) -> Self {
-        Self {
-            customer: ids.prefixed("cus_", 14),
-            subscription: ids.prefixed("sub_", 24),
-            price: ids.prefixed("price_", 24),
-            product: ids.prefixed("prod_", 14),
-            invoice: ids.prefixed("in_", 24),
-            payment_intent: ids.prefixed("pi_", 24),
-            checkout: ids.prefixed("cs_test_", 58),
-        }
-    }
-}
-
-fn stripe_subscription_object(s: &StripeIds, ts: i64, status: &str) -> Value {
-    json!({
-        "id": s.subscription,
-        "object": "subscription",
-        "cancel_at_period_end": false,
-        "created": ts,
-        "currency": "usd",
-        "customer": s.customer,
-        "items": {
-            "object": "list",
-            "data": [{
-                "id": format!("si_{}", &s.subscription[4..18]),
-                "object": "subscription_item",
-                "current_period_end": ts + 30 * 86_400,
-                "current_period_start": ts,
-                "price": {
-                    "id": s.price,
-                    "object": "price",
-                    "currency": "usd",
-                    "product": s.product,
-                    "recurring": { "interval": "month", "interval_count": 1 },
-                    "unit_amount": 4_900,
-                },
-                "quantity": 1,
-            }],
-        },
-        "latest_invoice": s.invoice,
-        "livemode": false,
-        "status": status,
-    })
-}
-
-fn stripe_invoice_object(
-    s: &StripeIds,
-    ts: i64,
-    status: &str,
-    attempt_count: u32,
-    paid: bool,
-) -> Value {
-    json!({
-        "id": s.invoice,
-        "object": "invoice",
-        "amount_due": 4_900,
-        "amount_paid": if paid { 4_900 } else { 0 },
-        "amount_remaining": if paid { 0 } else { 4_900 },
-        "attempt_count": attempt_count,
-        "billing_reason": "subscription_cycle",
-        "created": ts,
-        "currency": "usd",
-        "customer": s.customer,
-        "parent": {
-            "type": "subscription_details",
-            "subscription_details": { "subscription": s.subscription },
-        },
-        "payments": {
-            "object": "list",
-            "data": [{ "payment": { "type": "payment_intent", "payment_intent": s.payment_intent } }],
-        },
-        "status": status,
-    })
-}
-
-fn stripe_subscription(ids: &mut Ids) -> Vec<Spec> {
-    let s = std::rc::Rc::new(StripeIds::new(ids));
-    let email = format!("jenny.rosen+{}@example.com", ids.digits(4));
-    let mut out = Vec::new();
-    {
-        let s = s.clone();
-        out.push(spec("customer.created", move |ids, ts| {
-            let customer = json!({
-                "id": s.customer, "object": "customer", "created": ts, "email": email,
-                "livemode": false, "metadata": {}, "name": "Jenny Rosen",
-            });
-            stripe_envelope(ids, ts, "customer.created", customer)
-        }));
-    }
-    {
-        let s = s.clone();
-        out.push(spec("checkout.session.completed", move |ids, ts| {
-            let session = json!({
-                "id": s.checkout, "object": "checkout.session", "amount_total": 4_900,
-                "created": ts, "currency": "usd", "customer": s.customer, "livemode": false,
-                "mode": "subscription", "payment_status": "paid", "status": "complete",
-                "subscription": s.subscription,
-            });
-            stripe_envelope(ids, ts, "checkout.session.completed", session)
-        }));
-    }
-    {
-        let s = s.clone();
-        out.push(spec("customer.subscription.created", move |ids, ts| {
-            let sub = stripe_subscription_object(&s, ts, "incomplete");
-            stripe_envelope(ids, ts, "customer.subscription.created", sub)
-        }));
-    }
-    for (kind, status, paid) in [
-        ("invoice.created", "draft", false),
-        ("invoice.finalized", "open", false),
-        ("invoice.paid", "paid", true),
-    ] {
-        let s = s.clone();
-        out.push(spec(kind, move |ids, ts| {
-            let mut invoice = stripe_invoice_object(&s, ts, status, u32::from(paid), paid);
-            invoice["billing_reason"] = json!("subscription_create");
-            stripe_envelope(ids, ts, kind, invoice)
-        }));
-    }
-    out.push(spec("customer.subscription.updated", move |ids, ts| {
-        let data = json!({
-            "object": stripe_subscription_object(&s, ts, "active"),
-            "previous_attributes": { "status": "incomplete" },
-        });
-        stripe_event(ids, ts, "customer.subscription.updated", data)
-    }));
-    out
-}
-
-fn stripe_payment_failure(ids: &mut Ids) -> Vec<Spec> {
-    let s = std::rc::Rc::new(StripeIds::new(ids));
-    let mut out = Vec::new();
-    {
-        let s = s.clone();
-        out.push(spec("invoice.created", move |ids, ts| {
-            stripe_envelope(
-                ids,
-                ts,
-                "invoice.created",
-                stripe_invoice_object(&s, ts, "draft", 0, false),
-            )
-        }));
-    }
-    for attempt in 1..=2_u32 {
-        let failed = s.clone();
-        out.push(spec("invoice.payment_failed", move |ids, ts| {
-            let mut invoice = stripe_invoice_object(&failed, ts, "open", attempt, false);
-            invoice["next_payment_attempt"] = if attempt < 2 {
-                json!(ts + 3 * 86_400)
-            } else {
-                Value::Null
-            };
-            stripe_envelope(ids, ts, "invoice.payment_failed", invoice)
-        }));
-        if attempt == 1 {
-            let s = s.clone();
-            out.push(spec("customer.subscription.updated", move |ids, ts| {
-                let sub = stripe_subscription_object(&s, ts, "past_due");
-                stripe_envelope(ids, ts, "customer.subscription.updated", sub)
-            }));
-        }
-    }
-    out.push(spec("customer.subscription.deleted", move |ids, ts| {
-        let mut sub = stripe_subscription_object(&s, ts, "canceled");
-        sub["canceled_at"] = json!(ts);
-        sub["cancellation_details"] = json!({ "reason": "payment_failed" });
-        stripe_envelope(ids, ts, "customer.subscription.deleted", sub)
-    }));
-    out
 }
 
 // ---------------------------------------------------------------- Paddle
@@ -1104,6 +923,14 @@ mod tests {
 
     const END: i64 = 1_764_590_000;
 
+    fn options(seed: u64) -> ScenarioOptions {
+        ScenarioOptions {
+            seed,
+            end_sec: END,
+            ..ScenarioOptions::default()
+        }
+    }
+
     #[test]
     fn every_scenario_is_signed_consistent_and_deterministic() {
         for info in SCENARIOS {
@@ -1114,14 +941,14 @@ mod tests {
                 }
                 _ => "dev_secret",
             };
-            let events = build_scenario(provider, info.name, 7, END).expect(info.name);
+            let events = build_scenario(provider, info.name, &options(7)).expect(info.name);
             assert_ne!(events.len(), 0);
             assert_eq!(
-                build_scenario(provider, info.name, 7, END).expect("again"),
+                build_scenario(provider, info.name, &options(7)).expect("again"),
                 events
             );
             assert_ne!(
-                build_scenario(provider, info.name, 8, END).expect("other seed"),
+                build_scenario(provider, info.name, &options(8)).expect("other seed"),
                 events
             );
             assert_eq!(events.last().expect("last").timestamp_sec, END);
@@ -1151,8 +978,8 @@ mod tests {
 
     #[test]
     fn chains_share_ids_and_look_like_the_provider() {
-        let events =
-            build_scenario(Provider::Stripe, "subscription-lifecycle", 1, END).expect("stripe");
+        let events = build_scenario(Provider::Stripe, "subscription-lifecycle", &options(1))
+            .expect("stripe");
         let names: Vec<&str> = events.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(
             names,
@@ -1188,13 +1015,14 @@ mod tests {
         let text = String::from_utf8(events[0].body.clone()).expect("utf8");
         assert!(text.starts_with("{\n  \"id\": \"evt_"), "{text}");
 
-        let linear = build_scenario(Provider::Linear, "issue-lifecycle", 1, END).expect("linear");
+        let linear =
+            build_scenario(Provider::Linear, "issue-lifecycle", &options(1)).expect("linear");
         let body: Value = serde_json::from_slice(&linear[0].body).expect("json");
         assert_eq!(body["webhookTimestamp"], linear[0].timestamp_sec * 1_000);
         assert_eq!(linear[0].headers["linear-event"], "Issue");
 
         let shopify =
-            build_scenario(Provider::Shopify, "order-lifecycle", 1, END).expect("shopify");
+            build_scenario(Provider::Shopify, "order-lifecycle", &options(1)).expect("shopify");
         assert_eq!(shopify[0].headers["x-shopify-topic"], "orders/create");
         assert_eq!(
             shopify[2].headers["x-shopify-event-id"], shopify[3].headers["x-shopify-event-id"],
@@ -1205,15 +1033,15 @@ mod tests {
             shopify[3].headers["x-shopify-webhook-id"]
         );
 
-        let github =
-            build_scenario(Provider::Github, "pull-request-lifecycle", 1, END).expect("github");
+        let github = build_scenario(Provider::Github, "pull-request-lifecycle", &options(1))
+            .expect("github");
         assert_eq!(github[0].headers["x-github-event"], "pull_request");
         assert_eq!(github[4].headers["x-github-event"], "push");
     }
 
     #[test]
     fn rejects_unknown_scenarios_with_the_available_list() {
-        let err = build_scenario(Provider::Stripe, "nope", 1, END).expect_err("unknown");
+        let err = build_scenario(Provider::Stripe, "nope", &options(1)).expect_err("unknown");
         assert_eq!(
             err.to_string(),
             "unknown scenario `nope` for stripe; available: subscription-lifecycle, payment-failure"

@@ -10,12 +10,15 @@ mod tunnel;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use hookloom_core::simulate::{
+    ApiVersion, Override, PinnedId, ScenarioOptions, StripeOptions, build_scenario, check_overrides,
+};
 use hookloom_core::{
     CaptureStore, CapturedDelivery, ChaosMode, HookloomError, Provider, build_chaos_schedule,
     new_delivery_id, sign_webhook, verify_webhook,
@@ -72,8 +75,14 @@ enum Command {
         #[arg(required_unless_present = "list")]
         provider: Option<String>,
         /// Scenario name, e.g. `subscription-lifecycle`.
-        #[arg(required_unless_present = "list")]
+        #[arg(required_unless_present_any = ["list", "fixture"], conflicts_with = "fixture")]
         scenario: Option<String>,
+        /// Send recorded Stripe events from this JSON file instead of a scenario: one event, an
+        /// array in delivery order, or the output of `stripe events list` or `hookloom export`.
+        #[arg(long, value_name = "FILE")]
+        fixture: Option<PathBuf>,
+        #[command(flatten)]
+        data: SimulatedDataArgs,
         /// List every provider scenario and exit.
         #[arg(long)]
         list: bool,
@@ -124,9 +133,16 @@ enum Command {
         /// Webhook route. Defaults to `http://localhost:3000/webhooks/<provider>`.
         #[arg(long)]
         url: Option<String>,
-        /// Provider scenario to fire (repeatable). Defaults to all of them; see `simulate --list`.
+        /// Provider scenario to fire (repeatable). Defaults to all of them, or to none with
+        /// `--fixture`; see `simulate --list`.
         #[arg(long = "scenario", value_name = "NAME")]
         scenarios: Vec<String>,
+        /// JSON file of recorded Stripe events to fire as a chain (repeatable), in the formats
+        /// `simulate --fixture` reads. Each check sends them with new event and object IDs.
+        #[arg(long = "fixture", value_name = "FILE")]
+        fixtures: Vec<PathBuf>,
+        #[command(flatten)]
+        data: SimulatedDataArgs,
         /// Signing secret. Defaults to the value your server already has in `--secret-env`, or a
         /// built-in test secret.
         #[arg(long, env = "HOOKLOOM_WEBHOOK_SECRET", hide_env_values = true)]
@@ -163,6 +179,20 @@ enum Command {
         /// Print the full report as JSON on stdout (the summary goes to stderr).
         #[arg(long)]
         json: bool,
+    },
+    /// Print captured Stripe events as a JSON array for `--fixture`, in delivery order.
+    ///
+    /// The bodies are what Stripe sent, customer data included: review them before committing.
+    Export {
+        /// SQLite capture vault recorded by `listen` or `connect`.
+        #[arg(long, default_value = "hookloom.db")]
+        db: PathBuf,
+        /// Capture to export (repeatable). Defaults to the most recent `--count` captures.
+        #[arg(long = "delivery", value_name = "DELIVERY_ID")]
+        deliveries: Vec<String>,
+        /// Number of most recent captures to export when no `--delivery` is given.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=500))]
+        count: u32,
     },
     /// Seed a SQLite capture vault with signed demo webhook deliveries.
     Seed { db: PathBuf },
@@ -270,6 +300,46 @@ enum ChaosCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// Makes simulated events match the handler under test.
+#[derive(Debug, Args)]
+struct SimulatedDataArgs {
+    /// Stripe API version to render events in. Use the one your webhook endpoint or SDK is pinned
+    /// to: the Go and .NET SDKs reject an event from another release train. Defaults to
+    /// 2026-12-16.endive.
+    #[arg(long, value_name = "VERSION")]
+    api_version: Option<ApiVersion>,
+    /// Use your own ID for a Stripe object (repeatable), e.g. `price=price_1Abc`.
+    #[arg(long = "id", value_name = "NAME=ID")]
+    ids: Vec<PinnedId>,
+    /// Set a field in the events (repeatable), e.g.
+    /// `checkout.session.completed:data.object.client_reference_id=user_1`. The event name is
+    /// optional and may end in `*`; the value is JSON, or else text.
+    #[arg(long = "set", value_name = "[EVENT:]PATH=VALUE")]
+    overrides: Vec<Override>,
+}
+
+impl SimulatedDataArgs {
+    fn stripe(&self) -> StripeOptions {
+        StripeOptions {
+            api_version: self.api_version.clone().unwrap_or_default(),
+            pinned_ids: self.ids.clone(),
+        }
+    }
+
+    /// Refuses options that would silently do nothing.
+    fn check(&self, provider: Provider, uses_scenarios: bool) -> Result<(), &'static str> {
+        if self.api_version.is_none() && self.ids.is_empty() {
+            Ok(())
+        } else if provider != Provider::Stripe {
+            Err("--api-version and --id apply to Stripe only; use --set for other providers")
+        } else if !uses_scenarios {
+            Err("--api-version and --id shape scenarios, but only a --fixture is sent; use --set")
+        } else {
+            Ok(())
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -392,25 +462,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 timeout: Duration::from_secs(timeout_sec.max(1)),
                 compare_bodies: !status_only,
             };
-            if !db.exists() {
-                return Err(format!("capture vault {} does not exist", db.display()).into());
-            }
-            let store = CaptureStore::open(&db)?;
-            let sources = if deliveries.is_empty() {
-                let mut recent = store.list_recent(count)?;
-                recent.reverse();
-                recent
-            } else {
-                deliveries
-                    .iter()
-                    .map(|id| {
-                        store
-                            .get(id)?
-                            .ok_or_else(|| format!("no capture `{id}` in {}", db.display()).into())
-                    })
-                    .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?
-            };
-            drop(store);
+            let sources = select_captures(&db, &deliveries, count)?;
             if sources.len() < 2 && plan.mode == ChaosModeArg::OutOfOrder {
                 eprintln!(
                     "hookloom: out-of-order with one capture cannot reorder anything; pass --count or several --delivery"
@@ -438,6 +490,8 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Command::Simulate {
             provider,
             scenario,
+            fixture,
+            data,
             list,
             target,
             secret,
@@ -454,19 +508,28 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 print!("{}", simulate::render_catalog());
                 return Ok(ExitCode::SUCCESS);
             }
-            let (Some(provider), Some(scenario)) = (provider, scenario) else {
-                return Err("simulate needs <PROVIDER> <SCENARIO> (see --list)".into());
-            };
-            let provider = parse_provider(&provider)?;
+            let provider = parse_provider(&provider.unwrap_or_default())?;
+            data.check(provider, fixture.is_none())?;
             let secret = secret.filter(|s| !s.is_empty()).ok_or(
                 "simulate signs every delivery: pass --secret or set HOOKLOOM_WEBHOOK_SECRET",
             )?;
-            let events = hookloom_core::simulate::build_scenario(
-                provider,
-                &scenario,
-                seed,
-                at.unwrap_or_else(unix_now_sec),
-            )?;
+            let end_sec = at.unwrap_or_else(unix_now_sec);
+            let (scenario, events) = if let Some(path) = fixture {
+                let fixture = simulate::read_fixture(&path, provider)?;
+                let events = fixture.events(end_sec, &data.overrides)?;
+                (fixture.name, events)
+            } else {
+                let scenario = scenario.unwrap_or_default();
+                let options = ScenarioOptions {
+                    seed,
+                    end_sec,
+                    stripe: data.stripe(),
+                    overrides: data.overrides.clone(),
+                };
+                let events = build_scenario(provider, &scenario, &options)?;
+                (scenario, events)
+            };
+            check_overrides(&data.overrides, events.iter().map(|e| e.name.as_str()))?;
             let chain = simulate::sign_chain(provider, &secret, &events)?;
             if dry_run {
                 println!("{}", serde_json::to_string_pretty(&chain)?);
@@ -510,6 +573,8 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             provider,
             url,
             scenarios,
+            fixtures,
+            data,
             secret,
             mut secret_env,
             copies,
@@ -534,11 +599,18 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             if secret_env.is_empty() {
                 secret_env.push(ci_gate::default_secret_env(provider));
             }
+            data.check(provider, !scenarios.is_empty() || fixtures.is_empty())?;
             let config = ci_gate::GateConfig {
                 command: target,
                 url: outbound::parse_target_url(&url)?,
                 provider,
                 scenarios,
+                fixtures: fixtures
+                    .iter()
+                    .map(|path| simulate::read_fixture(path, provider))
+                    .collect::<Result<_, _>>()?,
+                stripe: data.stripe(),
+                overrides: data.overrides,
                 secret: ci_gate::SecretSource::resolve(secret, &secret_env, |name| {
                     std::env::var(name).ok()
                 }),
@@ -563,6 +635,18 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             if !report.passed {
                 return Ok(ExitCode::from(ci_gate::EXIT_FINDINGS));
             }
+        }
+        Command::Export {
+            db,
+            deliveries,
+            count,
+        } => {
+            let events = simulate::export_events(&select_captures(&db, &deliveries, count)?)?;
+            eprintln!(
+                "hookloom: exported {} Stripe event(s); they hold the customer data Stripe sent, so review them before committing",
+                events.len()
+            );
+            println!("{}", serde_json::to_string_pretty(&events)?);
         }
         Command::Seed { db } => {
             let mut store = CaptureStore::open(&db)?;
@@ -652,6 +736,31 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The captures named by `deliveries`, or else the `count` most recent ones, oldest first.
+fn select_captures(
+    db: &Path,
+    deliveries: &[String],
+    count: u32,
+) -> Result<Vec<CapturedDelivery>, Box<dyn std::error::Error>> {
+    if !db.exists() {
+        return Err(format!("capture vault {} does not exist", db.display()).into());
+    }
+    let store = CaptureStore::open(db)?;
+    if deliveries.is_empty() {
+        let mut recent = store.list_recent(count)?;
+        recent.reverse();
+        return Ok(recent);
+    }
+    deliveries
+        .iter()
+        .map(|id| {
+            store
+                .get(id)?
+                .ok_or_else(|| format!("no capture `{id}` in {}", db.display()).into())
+        })
+        .collect()
 }
 
 /// Serves the console API in the background; a busy port only disables the API.

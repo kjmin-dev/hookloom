@@ -6,7 +6,10 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use clap::ValueEnum;
-use hookloom_core::simulate::{SimulateError, build_scenario, scenarios_for};
+use hookloom_core::simulate::{
+    Fixture, Override, ScenarioOptions, SimulateError, SimulatedEvent, StripeOptions,
+    build_scenario, check_overrides, scenarios_for,
+};
 use hookloom_core::{
     CapturedDelivery, ChaosMode, HookloomError, Provider, SignedTimestamp, build_chaos_schedule,
 };
@@ -52,8 +55,12 @@ pub struct GateConfig {
     pub command: String,
     pub url: Uri,
     pub provider: Provider,
-    /// Empty means every scenario of the provider.
+    /// Empty means every scenario of the provider, unless there are fixtures.
     pub scenarios: Vec<String>,
+    /// Recorded Stripe chains, fired after the scenarios.
+    pub fixtures: Vec<Fixture>,
+    pub stripe: StripeOptions,
+    pub overrides: Vec<Override>,
     pub secret: SecretSource,
     /// Variables the server reads its signing secret from.
     pub secret_env: Vec<String>,
@@ -134,6 +141,10 @@ pub enum GateError {
         origin: String,
         source: HookloomError,
     },
+    #[error(
+        "--id {0}=… would make every check reuse one object, and a handler that already processed it would pass without being tested; pin only customer, price or product here"
+    )]
+    PinnedChainObject(&'static str),
     #[error("cannot run the --assert command: {0}")]
     Assert(std::io::Error),
     #[error("interrupted")]
@@ -208,6 +219,7 @@ pub struct GateReport {
 /// One simulated chain as replayable deliveries, in the provider's order.
 struct Chain {
     scenario: String,
+    event_names: Vec<String>,
     events: Vec<CapturedDelivery>,
 }
 
@@ -226,41 +238,56 @@ impl Gate<'_> {
         let id_seed = check.bytes().fold(self.run_id, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
         });
-        let now_sec = unix_now_ms() / 1_000;
-        self.scenarios
+        let options = ScenarioOptions {
+            seed: id_seed,
+            end_sec: unix_now_ms() / 1_000,
+            stripe: self.config.stripe.clone(),
+            overrides: self.config.overrides.clone(),
+        };
+        let scenarios = self.scenarios.iter().map(|scenario| {
+            let events = build_scenario(self.config.provider, scenario, &options)?;
+            self.chain(scenario, &events)
+        });
+        let fixtures = self.config.fixtures.iter().enumerate().map(|(i, fixture)| {
+            // Two fixtures may hold the same events.
+            let fresh = fixture.with_fresh_ids(id_seed.wrapping_add(i as u64));
+            let events = fresh.events(options.end_sec, &options.overrides)?;
+            self.chain(&fixture.name, &events)
+        });
+        scenarios.chain(fixtures).collect()
+    }
+
+    fn chain(&self, scenario: &str, events: &[SimulatedEvent]) -> Result<Chain, GateError> {
+        let event_names = events.iter().map(|event| event.name.clone()).collect();
+        let events = events
             .iter()
-            .map(|scenario| {
-                let events = build_scenario(self.config.provider, scenario, id_seed, now_sec)?;
-                let events = events
-                    .iter()
-                    .enumerate()
-                    .map(|(i, event)| {
-                        let headers = event
-                            .signed_headers(self.config.provider, self.config.secret.value())
-                            .map_err(|source| GateError::Sign {
-                                origin: self.config.secret.describe(),
-                                source,
-                            })?;
-                        Ok(CapturedDelivery {
-                            delivery_id: format!("{scenario} #{} {}", i + 1, event.name),
-                            provider: Some(self.config.provider),
-                            verified: true,
-                            received_at_ms: event.timestamp_sec * 1_000,
-                            method: "POST".to_owned(),
-                            path: None,
-                            target_status: None,
-                            target_duration_ms: None,
-                            headers,
-                            raw_body: event.body.clone(),
-                        })
-                    })
-                    .collect::<Result<Vec<_>, GateError>>()?;
-                Ok(Chain {
-                    scenario: scenario.clone(),
-                    events,
+            .enumerate()
+            .map(|(i, event)| {
+                let headers = event
+                    .signed_headers(self.config.provider, self.config.secret.value())
+                    .map_err(|source| GateError::Sign {
+                        origin: self.config.secret.describe(),
+                        source,
+                    })?;
+                Ok(CapturedDelivery {
+                    delivery_id: format!("{scenario} #{} {}", i + 1, event.name),
+                    provider: Some(self.config.provider),
+                    verified: true,
+                    received_at_ms: event.timestamp_sec * 1_000,
+                    method: "POST".to_owned(),
+                    path: None,
+                    target_status: None,
+                    target_duration_ms: None,
+                    headers,
+                    raw_body: event.body.clone(),
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, GateError>>()?;
+        Ok(Chain {
+            scenario: scenario.to_owned(),
+            event_names,
+            events,
+        })
     }
 
     async fn chaos(
@@ -329,6 +356,13 @@ impl Gate<'_> {
                     "; every one was rejected, so check that the server reads its signing secret from {} (--secret-env)",
                     self.config.secret_env.join(" or ")
                 );
+                if self.config.provider == Provider::Stripe {
+                    let _ = write!(
+                        summary,
+                        ", and that its Stripe SDK expects API version {} (--api-version)",
+                        self.config.stripe.api_version
+                    );
+                }
             }
         }
         Ok(CheckReport::ran("baseline", summary, findings))
@@ -645,7 +679,15 @@ async fn interrupted() {
 }
 
 pub async fn run_gate(client: &HttpClient, config: &GateConfig) -> Result<GateReport, GateError> {
-    let scenarios = if config.scenarios.is_empty() {
+    if let Some(pinned) = config
+        .stripe
+        .pinned_ids
+        .iter()
+        .find(|pinned| !pinned.kind.predates_chain())
+    {
+        return Err(GateError::PinnedChainObject(pinned.kind.as_str()));
+    }
+    let scenarios = if config.scenarios.is_empty() && config.fixtures.is_empty() {
         scenarios_for(config.provider)
             .map(|s| s.name.to_owned())
             .collect()
@@ -658,8 +700,10 @@ pub async fn run_gate(client: &HttpClient, config: &GateConfig) -> Result<GateRe
         scenarios,
         run_id: unix_now_ms() as u64,
     };
-    // Reject a bad scenario or secret before starting anything.
+    // Reject a bad scenario, override or secret before starting anything.
     let chains = gate.chains("baseline")?;
+    let names = chains.iter().flat_map(|chain| &chain.event_names);
+    check_overrides(&config.overrides, names.map(String::as_str))?;
     if accepts_connections(&config.url).await {
         return Err(GateError::AddressInUse(config.url.to_string()));
     }
@@ -794,6 +838,9 @@ mod tests {
             url: "http://localhost:1/hooks".parse().expect("uri"),
             provider,
             scenarios: Vec::new(),
+            fixtures: Vec::new(),
+            stripe: StripeOptions::default(),
+            overrides: Vec::new(),
             secret: SecretSource::BuiltIn,
             secret_env: vec![default_secret_env(provider)],
             copies: 4,

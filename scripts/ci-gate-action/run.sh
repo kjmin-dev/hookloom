@@ -21,9 +21,13 @@ add_each() {
   done <<<"$2"
 }
 add_each --scenario "$GATE_SCENARIOS"
+add_each --fixture "$GATE_FIXTURES"
+add_each --id "$GATE_IDS"
+add_each --set "$GATE_SET"
 add_each --secret-env "$GATE_SECRET_ENV"
 add_each --skip "$GATE_SKIP"
 
+if [[ -n $GATE_API_VERSION ]]; then args+=(--api-version "$GATE_API_VERSION"); fi
 if [[ -n $GATE_URL ]]; then args+=(--url "$GATE_URL"); fi
 if [[ -n $GATE_ASSERT ]]; then args+=(--assert "$GATE_ASSERT"); fi
 if [[ $GATE_STATUS_ONLY == true ]]; then args+=(--status-only); fi
