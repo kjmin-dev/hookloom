@@ -443,8 +443,9 @@ async fn captured_events_replay_from_an_exported_fixture() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handler_can_fetch_the_simulated_objects() {
     let (addr, _receiver) = spawn_receiver().await;
-    // Below the ephemeral range, and rarely the same in two runs.
-    let port = 30_000 + std::process::id() % 10_000;
+    // Rarely the same in two runs, and below the ports that Linux (from 32768) and macOS (from
+    // 49152) hand to outgoing connections.
+    let port = 10_000 + std::process::id() % 10_000;
     let run = |provider: &str, scenario: &str, api: &str| {
         hookloom(strings(&[
             "simulate",
