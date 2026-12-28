@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Turns the action's inputs into `hookloom ci-gate` arguments. Inputs arrive as environment
+# variables, so nothing in them is evaluated here.
+set -euo pipefail
+
+args=(
+  --target "$GATE_COMMAND"
+  --provider "$GATE_PROVIDER"
+  --copies "$GATE_COPIES"
+  --seed "$GATE_SEED"
+  --ready-timeout-sec "$GATE_READY_TIMEOUT_SEC"
+)
+
+# add_each <flag> <newline-separated values>
+add_each() {
+  local value
+  while IFS= read -r value; do
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ -n $value ]]; then args+=("$1" "$value"); fi
+  done <<<"$2"
+}
+add_each --scenario "$GATE_SCENARIOS"
+add_each --secret-env "$GATE_SECRET_ENV"
+add_each --skip "$GATE_SKIP"
+
+if [[ -n $GATE_URL ]]; then args+=(--url "$GATE_URL"); fi
+if [[ -n $GATE_ASSERT ]]; then args+=(--assert "$GATE_ASSERT"); fi
+if [[ $GATE_STATUS_ONLY == true ]]; then args+=(--status-only); fi
+# Through the environment, because other processes can read arguments.
+if [[ -n $GATE_SECRET ]]; then export HOOKLOOM_WEBHOOK_SECRET="$GATE_SECRET"; fi
+unset GATE_SECRET
+
+code=0
+"$HOOKLOOM_ROOT/bin/hookloom" ci-gate "${args[@]}" || code=$?
+echo "exit-code=$code" >>"$GITHUB_OUTPUT"
+exit "$code"

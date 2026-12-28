@@ -1,0 +1,86 @@
+name: Hookloom webhook gate
+description: Start your server and fail the build when its webhook route is not idempotent or accepts forged signatures.
+branding:
+  icon: shield
+  color: orange
+
+inputs:
+  command:
+    description: Shell command that starts your server, e.g. `npm start`.
+    required: true
+  provider:
+    description: stripe, paddle, github, standard_webhooks, clerk, linear, shopify or elevenlabs.
+    required: true
+  url:
+    description: Webhook route. Defaults to http://localhost:3000/webhooks/<provider>.
+    default: ''
+  secret-env:
+    description: Variables your server reads its signing secret from, one per line. Defaults to <PROVIDER>_WEBHOOK_SECRET.
+    default: ''
+  secret:
+    description: Signing secret. Defaults to the value already in secret-env, or a built-in test secret.
+    default: ''
+  scenarios:
+    description: Scenarios to fire, one per line. Defaults to every scenario of the provider.
+    default: ''
+  skip:
+    description: Checks to leave out, one per line (duplicate-storm, out-of-order, expired-timestamp, tampered-body, missing-signature).
+    default: ''
+  assert:
+    description: Shell command to run after the checks while the server is up. A non-zero exit fails the build.
+    default: ''
+  copies:
+    description: Concurrent copies of each event in the duplicate storm.
+    default: '8'
+  seed:
+    description: Seed for the shuffled order.
+    default: '42'
+  status-only:
+    description: Set to true to compare only status codes across copies, not response bodies.
+    default: 'false'
+  ready-timeout-sec:
+    description: Seconds to wait for your server to accept connections.
+    default: '60'
+  working-directory:
+    description: Directory to run the command in.
+    default: .
+
+outputs:
+  exit-code:
+    description: 0 when every check passed, 3 when your server produced findings, 1 when the gate could not run.
+    value: ${{ steps.gate.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - id: source
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/scripts/ci-gate-action/locate.sh"'
+    - id: cache
+      uses: actions/cache@v6
+      with:
+        path: ${{ steps.source.outputs.root }}
+        key: hookloom-ci-gate-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.digest }}
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        HOOKLOOM_ROOT: ${{ steps.source.outputs.root }}
+      run: '"$GITHUB_ACTION_PATH/scripts/ci-gate-action/build.sh"'
+    - id: gate
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        HOOKLOOM_ROOT: ${{ steps.source.outputs.root }}
+        GATE_COMMAND: ${{ inputs.command }}
+        GATE_PROVIDER: ${{ inputs.provider }}
+        GATE_URL: ${{ inputs.url }}
+        GATE_SECRET_ENV: ${{ inputs.secret-env }}
+        GATE_SECRET: ${{ inputs.secret }}
+        GATE_SCENARIOS: ${{ inputs.scenarios }}
+        GATE_SKIP: ${{ inputs.skip }}
+        GATE_ASSERT: ${{ inputs.assert }}
+        GATE_COPIES: ${{ inputs.copies }}
+        GATE_SEED: ${{ inputs.seed }}
+        GATE_STATUS_ONLY: ${{ inputs.status-only }}
+        GATE_READY_TIMEOUT_SEC: ${{ inputs.ready-timeout-sec }}
+      run: '"$GITHUB_ACTION_PATH/scripts/ci-gate-action/run.sh"'
