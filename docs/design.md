@@ -25,6 +25,7 @@ Self-Hosted Cloudflare Worker + Durable Object (apps/relay-worker)
         │ WebSocket TunnelEnvelope (body_base64 + headers)
         ▼
 Local `hookloom` Daemon (Rust + SQLite WAL CaptureStore)
+        ├──▶ `connect --forward` / `listen --forward`: exact bytes to the Local App (:3000)
         ├──▶ Constant-time HMAC & replay-window verifier (hookloom-core)
         ├──▶ ChaosPlanner + `chaos run` executor (DuplicateStorm / OutOfOrder / ExpiredTimestamp / LatencyJitter) ──▶ Local App (:3000)
         └──▶ Studio Console & @hookloom/codegen (Zod + Vitest suite)
@@ -78,6 +79,10 @@ How the relay answers an ingress request:
 
 The relay fans each delivery out to every attached CLI and answers with the first ack. The forward target may be `http://` or `https://`; HTTPS trusts the platform roots plus any PEM certificates given with `--forward-ca` (for self-signed or mkcert dev certificates), and a certificate it does not trust is acked `502`. The CLI strips hop-by-hop headers (`host`, `content-length`, `connection`, `transfer-encoding`, …), forwards every other header and the decoded bytes unchanged, times out the target after 25 s (`504` ack) and acks `502` when the target is unreachable. It reconnects with capped exponential backoff (0.5 s → 30 s, +25% jitter) and stops without retrying on handshake `400`/`401`/`403`/`404`/`426` or a `1008` policy close.
 
+### Without a relay
+
+`hookloom listen --forward <url>` does the same on one machine, for a sender that can already reach it (`stripe listen --forward-to localhost:4242/webhooks/stripe`, `hookloom simulate`, another local service). It forwards the exact bytes and headers with the same rules, and answers with the app's own status, content type and body plus `X-Hookloom-Delivery-Id`. An unreachable app gives `502`, one that takes longer than `--forward-timeout-sec` (25) gives `504`, and both deliveries are captured. A forward URL that is only an origin keeps the path of each delivery. The sender is answered before the capture is written, so that a WAL checkpoint never delays it. Deliveries whose signature does not verify are forwarded too, because rejecting them is the app's job. Without `--forward`, `listen` answers by itself: `200` for a verified delivery and `401` for any other.
+
 ## 6. Chaos replay executor
 
 `hookloom chaos run --db hookloom.db --target <url>` replays captures from the vault (`--delivery <id>`, repeatable, or the most recent `--count`, oldest first) on a seeded `build_chaos_schedule` plan:
@@ -125,10 +130,10 @@ Every mode also fails on transport errors (unreachable or `--timeout-sec` exceed
 
 The console edits one captured body and replays it at a local handler, either re-signed or with the captured signature. The CLI does the signing and the sending, through the same address that serves `GET /api/captures`:
 
-| Request            | Purpose                                                                                                               |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/replay`  | `default_target` (the `connect --forward` URL, `null` for `listen`) and `has_secret`; the secret itself is never sent |
-| `POST /api/replay` | Sends one replay and returns what went out and what came back                                                         |
+| Request            | Purpose                                                                                                                               |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/replay`  | `default_target` (the `--forward` URL of `connect` or `listen`, `null` without one) and `has_secret`; the secret itself is never sent |
+| `POST /api/replay` | Sends one replay and returns what went out and what came back                                                                         |
 
 `POST` body fields:
 
@@ -180,6 +185,6 @@ All checks also fail when the server cannot be reached. `--skip <check>` leaves 
 
 | Gate                                        | Workload                                     | Target                             | Status                                                                                                                                |
 | ------------------------------------------- | -------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| Local wiretap pass-through + SQLite capture | 64 KB signed Stripe payload on localhost     | Added p99 latency <= 1.2 ms        | Not measured                                                                                                                          |
+| Local wiretap pass-through + SQLite capture | 64 KB signed Stripe payload on localhost     | Added p99 latency <= 1.2 ms        | Added p99 0.35 ms and p50 0.31 ms (release, 4,000 sequential requests each way, three runs, Apple-silicon laptop)                     |
 | Multi-sample Zod inference                  | 200 captured deliveries with nested objects  | Merge + codegen <= 5 ms in browser | Not measured                                                                                                                          |
 | Duplicate storm concurrency                 | 32 simultaneous replays against local target | Scheduled dispatch skew <= 2 ms    | Group skew 0.35–1.6 ms (release) and 0.5–0.7 ms (debug) on an Apple-silicon laptop; dispatch lands 2–4 ms after the scheduled instant |

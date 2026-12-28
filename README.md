@@ -38,6 +38,17 @@ cargo run -p hookloom -- listen --listen 127.0.0.1:4242 --secret whsec_dev
 
 `listen` and `connect` detect the provider from the signature header unless `--provider` is given, and record unsigned or unrecognized deliveries too (provider `unknown`), with their HTTP method and path.
 
+## Watch the webhooks your app receives locally
+
+Put the wiretap between the Stripe CLI (or any local sender) and your app:
+
+```sh
+stripe listen --forward-to localhost:4242/webhooks/stripe
+cargo run -p hookloom -- listen --forward http://localhost:3000 --secret whsec_...
+```
+
+Your app gets the exact bytes and headers, Stripe gets your app's answer, and every delivery is kept in `hookloom.db` for the console and `chaos run`. `--secret` is the one `stripe listen` prints, and is only used to mark captures as verified. No relay and no Cloudflare account are needed.
+
 ## Receive real webhooks through your own relay
 
 Deploy the relay Worker to your Cloudflare account and give it a token:
@@ -127,7 +138,7 @@ Select a capture to edit its body and replay it at your local handler:
 - **Re-sign with the dev secret** computes a valid signature over the edited bytes, dated now. The CLI signs with its own `--secret`, which never reaches the browser.
 - **Keep the captured signature** sends the original headers, so your handler should reject the edited body.
 
-The editor shows what changed, whether the request went out with a valid signature, and how the handler answered. Replays go only to loopback addresses or the `connect --forward` origin, and are not added to the capture vault. The API is specified in [docs/design.md](docs/design.md#8-edit-re-sign-and-replay).
+The editor shows what changed, whether the request went out with a valid signature, and how the handler answered. Replays go only to loopback addresses or the `--forward` origin, and are not added to the capture vault. The API is specified in [docs/design.md](docs/design.md#8-edit-re-sign-and-replay).
 
 ## Schema & Vitest regression codegen
 

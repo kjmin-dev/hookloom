@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use http::header::{HeaderName, HeaderValue};
+use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{Method, Request, Uri};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
@@ -143,7 +143,22 @@ pub struct Exchange {
     /// Wall time in microseconds, for sub-millisecond comparisons.
     pub duration_us: u64,
     pub body: Bytes,
+    pub content_type: Option<HeaderValue>,
     pub error: Option<String>,
+}
+
+impl Exchange {
+    /// A request that never got as far as the target.
+    pub fn failed(status: http::StatusCode, error: String) -> Self {
+        Self {
+            status_code: status.as_u16(),
+            duration_ms: 0,
+            duration_us: 0,
+            body: Bytes::new(),
+            content_type: None,
+            error: Some(error),
+        }
+    }
 }
 
 /// Sends `raw_body` verbatim to `target` with the given headers (minus hop-by-hop ones), and
@@ -164,6 +179,7 @@ pub async fn send(
             duration_ms: u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX),
             duration_us: u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
             body: Bytes::new(),
+            content_type: None,
             error: Some(error),
         }
     };
@@ -202,23 +218,25 @@ pub async fn send(
             message
         })?;
         let status = response.status().as_u16();
+        let content_type = response.headers().get(CONTENT_TYPE).cloned();
         let body = response
             .into_body()
             .collect()
             .await
             .map_err(|err| format!("read response body: {err}"))?
             .to_bytes();
-        Ok::<(u16, Bytes), String>((status, body))
+        Ok::<_, String>((status, content_type, body))
     };
 
     match tokio::time::timeout(timeout, exchange).await {
-        Ok(Ok((status_code, body))) => {
+        Ok(Ok((status_code, content_type, body))) => {
             let elapsed = started.elapsed();
             Exchange {
                 status_code,
                 duration_ms: u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX),
                 duration_us: u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
                 body,
+                content_type,
                 error: None,
             }
         }

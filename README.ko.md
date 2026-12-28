@@ -28,6 +28,17 @@ mise install
 mise run check
 ```
 
+## 로컬 앱이 받는 웹훅 지켜보기
+
+Stripe CLI(또는 다른 로컬 발신자)와 앱 사이에 와이어탭을 둡니다.
+
+```sh
+stripe listen --forward-to localhost:4242/webhooks/stripe
+cargo run -p hookloom -- listen --forward http://localhost:3000 --secret whsec_...
+```
+
+앱은 원본 바이트와 헤더를 그대로 받고, Stripe는 앱의 응답을 받으며, 모든 전달은 콘솔과 `chaos run`에서 쓸 수 있도록 `hookloom.db`에 남습니다. `--secret`은 `stripe listen`이 출력하는 값이고, 캡처에 검증 여부를 표시하는 데만 씁니다. 릴레이도 Cloudflare 계정도 필요 없습니다.
+
 ## 내 릴레이로 실제 웹훅 받기
 
 릴레이 Worker를 본인 Cloudflare 계정에 배포하고 토큰을 등록합니다.
@@ -117,7 +128,7 @@ pnpm dev:console
 - **개발용 시크릿으로 재서명:** 고친 바이트에 현재 시각으로 올바른 서명을 만듭니다. 서명은 CLI가 자신의 `--secret`으로 하며, 시크릿은 브라우저로 전달되지 않습니다.
 - **캡처된 서명 유지:** 원래 헤더를 그대로 보냅니다. 핸들러는 고친 본문을 거부해야 합니다.
 
-편집기는 바뀐 부분, 보낸 요청의 서명이 올바른지, 핸들러의 응답을 보여줍니다. 재전송은 루프백 주소나 `connect --forward`의 오리진으로만 나가고, 캡처 DB에는 기록되지 않습니다. API는 [설계 문서](docs/design.md#8-edit-re-sign-and-replay)에 정리되어 있습니다.
+편집기는 바뀐 부분, 보낸 요청의 서명이 올바른지, 핸들러의 응답을 보여줍니다. 재전송은 루프백 주소나 `--forward`의 오리진으로만 나가고, 캡처 DB에는 기록되지 않습니다. API는 [설계 문서](docs/design.md#8-edit-re-sign-and-replay)에 정리되어 있습니다.
 
 ## 라이선스
 

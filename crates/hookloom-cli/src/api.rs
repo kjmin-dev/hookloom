@@ -27,7 +27,7 @@ pub struct ApiState {
     pub client: LazyClient,
     /// Dev signing secret. It is used to sign, and never returned to the browser.
     pub secret: Option<String>,
-    /// `connect --forward`; `listen` has no target of its own.
+    /// The `--forward` URL, if any.
     pub default_target: Option<Uri>,
 }
 
