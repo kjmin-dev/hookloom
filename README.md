@@ -142,6 +142,8 @@ const vitestSource = generateVitestIdempotencySuite({
 });
 ```
 
+The suite sends the captured event to your running handler, freshly signed for its provider: once, as concurrent copies, changed after signing, unsigned, and with an old signature. Run it with `WEBHOOK_URL` and `WEBHOOK_SECRET` set. Responses cannot show a second write, so fill in its `countEffects()` with a query against your database; until then that test is reported as skipped.
+
 ## License
 
 [MIT](LICENSE)

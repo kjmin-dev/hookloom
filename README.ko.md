@@ -119,6 +119,10 @@ pnpm dev:console
 
 편집기는 바뀐 부분, 보낸 요청의 서명이 올바른지, 핸들러의 응답을 보여줍니다. 재전송은 루프백 주소나 `connect --forward`의 오리진으로만 나가고, 캡처 DB에는 기록되지 않습니다. API는 [설계 문서](docs/design.md#8-edit-re-sign-and-replay)에 정리되어 있습니다.
 
+## 스키마와 Vitest 회귀 테스트 생성
+
+콘솔의 _Vitest Suite_ 탭(`@hookloom/codegen`의 `generateVitestIdempotencySuite`)은 캡처한 이벤트를 실행 중인 핸들러로 보내는 테스트를 만듭니다. 프로바이더 방식으로 새로 서명해 한 번, 동시에 여러 번, 서명 후 변조해서, 서명 없이, 오래된 서명으로 보냅니다. `WEBHOOK_URL`과 `WEBHOOK_SECRET`을 지정해 실행합니다. 응답으로는 두 번 기록했는지 알 수 없으므로 `countEffects()`에 데이터베이스 조회를 채워 넣어야 하고, 그전까지 해당 테스트는 건너뜀으로 표시됩니다.
+
 ## 라이선스
 
 [MIT](LICENSE)

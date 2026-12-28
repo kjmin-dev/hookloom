@@ -129,6 +129,7 @@ export function App() {
       provider: focus.provider,
       eventName: focus.eventName,
       sampleRawBody: sample.rawBody,
+      headers: sample.headers,
     });
   }, [focus, focusCaptures]);
 
