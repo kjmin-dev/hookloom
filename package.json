@@ -15,7 +15,7 @@
     "lint": "oxlint --deny-warnings --report-unused-disable-directives-severity=error",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
-    "dev:console": "pnpm --filter @hookloom/console dev"
+    "dev:console": "pnpm --filter @hookloom/codegen build && pnpm --filter @hookloom/console dev"
   },
   "devDependencies": {
     "@types/node": "catalog:",
