@@ -2,7 +2,7 @@
 //! (replays): exact raw bytes out, status/latency/body back.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,7 @@ use hyper_util::rt::TokioExecutor;
 use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
+use tokio::sync::OnceCell;
 
 pub type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
@@ -104,6 +105,33 @@ pub fn client_with_roots(roots: RootCertStore) -> Result<HttpClient, OutboundErr
         .enable_http1()
         .build();
     Ok(Client::builder(TokioExecutor::new()).build(connector))
+}
+
+/// A client built on first use. Reading the platform's trust store can take most of a second on
+/// macOS, which `hookloom listen` should not spend before it starts capturing.
+pub struct LazyClient {
+    extra_ca: Option<PathBuf>,
+    client: OnceCell<HttpClient>,
+}
+
+impl LazyClient {
+    pub fn new(extra_ca: Option<PathBuf>) -> Self {
+        Self {
+            extra_ca,
+            client: OnceCell::new(),
+        }
+    }
+
+    pub async fn get(&self) -> Result<&HttpClient, OutboundError> {
+        self.client
+            .get_or_try_init(async || {
+                let extra_ca = self.extra_ca.clone();
+                tokio::task::spawn_blocking(move || build_client(extra_ca.as_deref()))
+                    .await
+                    .map_err(|err| OutboundError::Tls(err.to_string()))?
+            })
+            .await
+    }
 }
 
 /// Result of one outbound exchange. Transport failures are mapped onto gateway statuses (502

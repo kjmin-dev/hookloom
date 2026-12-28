@@ -287,9 +287,17 @@ async function main() {
     `got ${bigRes.status}`,
   );
 
-  await sleep(200);
-  const api = await fetch(`http://127.0.0.1:${apiPort}/api/captures?limit=10`);
-  const { captures } = await api.json();
+  // The CLI acknowledges a delivery before recording it, so the last one may still be in flight.
+  let captures = [];
+  await waitFor(
+    'every delivery to be recorded',
+    async () => {
+      const api = await fetch(`http://127.0.0.1:${apiPort}/api/captures?limit=10`);
+      ({ captures } = await api.json());
+      return captures.length >= 4;
+    },
+    10_000,
+  ).catch(() => {});
   const stripeCapture = captures.find((c) => c.provider === 'stripe' && c.target_status === 200);
   check('capture API lists tunneled deliveries', captures.length === 4, `got ${captures.length}`);
   check(
@@ -322,6 +330,35 @@ async function main() {
     'capture API refuses non-loopback Host headers',
     forbiddenStatus === 403,
     `got ${forbiddenStatus}`,
+  );
+
+  // The console's editor: change the amount, let the CLI re-sign, and use the --forward URL.
+  const editedBody = stripeBody.replace('49000', '1');
+  const replay = async (signature) => {
+    const res = await fetch(`http://127.0.0.1:${apiPort}/api/replay`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        delivery_id: stripeCapture?.delivery_id,
+        signature,
+        body_base64: Buffer.from(editedBody, 'utf8').toString('base64'),
+      }),
+    });
+    return res.json();
+  };
+  const resigned = await replay('resign');
+  check(
+    'edited capture is re-signed and accepted by the forward target',
+    resigned.status_code === 200 &&
+      resigned.signature_status === 'valid' &&
+      received.at(-1)?.body.equals(Buffer.from(editedBody, 'utf8')) === true,
+    JSON.stringify(resigned).slice(0, 300),
+  );
+  const preserved = await replay('preserve');
+  check(
+    'edited capture with its captured signature is rejected by the forward target',
+    preserved.status_code === 400 && preserved.signature_status === 'invalid',
+    JSON.stringify(preserved).slice(0, 300),
   );
 
   await stop(tunnel);

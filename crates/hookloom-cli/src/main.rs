@@ -1,6 +1,7 @@
 mod api;
 mod chaos;
 mod outbound;
+mod replay;
 mod simulate;
 mod tunnel;
 
@@ -153,10 +154,10 @@ enum Command {
         /// SQLite capture vault.
         #[arg(long, default_value = "hookloom.db")]
         db: PathBuf,
-        /// Address for the console capture API (`GET /api/captures`).
+        /// Address for the console API (`/api/captures`, `/api/replay`).
         #[arg(long, default_value = "127.0.0.1:4242")]
         api: SocketAddr,
-        /// Do not start the console capture API.
+        /// Do not start the console API.
         #[arg(long)]
         no_api: bool,
         /// Seconds to wait for the local target before acknowledging 504.
@@ -458,24 +459,27 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             secret,
         } => {
             let p = provider.as_deref().map(parse_provider).transpose()?;
-            let store = Arc::new(Mutex::new(CaptureStore::open(&db)?));
-            let secret = Arc::new(secret);
+            let state = Arc::new(api::ApiState {
+                store: Arc::new(Mutex::new(CaptureStore::open(&db)?)),
+                client: outbound::LazyClient::new(None),
+                secret: Some(secret).filter(|s| !s.is_empty()),
+                default_target: None,
+            });
             let listener = TcpListener::bind(listen).await?;
             println!(
-                "hookloom wiretap listening on http://{listen} (provider={})",
+                "hookloom wiretap listening on http://{} (provider={})",
+                listener.local_addr()?,
                 p.map_or("auto-detect", Provider::as_str)
             );
 
             loop {
-                let (stream, _) = listener.accept().await?;
-                let store = Arc::clone(&store);
-                let secret = Arc::clone(&secret);
+                let (stream, peer) = listener.accept().await?;
+                let state = Arc::clone(&state);
                 tokio::spawn(async move {
                     let io = TokioIo::new(stream);
                     let svc = service_fn(move |req| {
-                        let store = Arc::clone(&store);
-                        let secret = Arc::clone(&secret);
-                        async move { handle_wiretap(req, p, &secret, store).await }
+                        let state = Arc::clone(&state);
+                        async move { handle_wiretap(req, peer, p, &state).await }
                     });
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(io, svc)
@@ -505,7 +509,13 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
 
             let store = Arc::new(Mutex::new(CaptureStore::open(&db)?));
             if !no_api {
-                spawn_capture_api(api, Arc::clone(&store)).await;
+                let state = api::ApiState {
+                    store: Arc::clone(&store),
+                    client: outbound::LazyClient::new(config.forward_ca.clone()),
+                    secret: config.secret.clone(),
+                    default_target: Some(config.forward.clone()),
+                };
+                spawn_console_api(api, Arc::new(state)).await;
             }
             println!(
                 "hookloom: connecting {} (captures -> {})",
@@ -527,8 +537,8 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Serves the console capture API in the background; a busy port only disables the API.
-async fn spawn_capture_api(addr: SocketAddr, store: Arc<Mutex<CaptureStore>>) {
+/// Serves the console API in the background; a busy port only disables the API.
+async fn spawn_console_api(addr: SocketAddr, state: Arc<api::ApiState>) {
     let listener = match TcpListener::bind(addr).await {
         Ok(listener) => listener,
         Err(err) => {
@@ -542,18 +552,17 @@ async fn spawn_capture_api(addr: SocketAddr, store: Arc<Mutex<CaptureStore>>) {
     );
     tokio::spawn(async move {
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
+            let Ok((stream, peer)) = listener.accept().await else {
                 continue;
             };
-            let store = Arc::clone(&store);
+            let state = Arc::clone(&state);
             tokio::spawn(async move {
                 let svc = service_fn(move |req: Request<Incoming>| {
-                    let store = Arc::clone(&store);
+                    let state = Arc::clone(&state);
                     async move {
-                        let reply = if req.method() == Method::GET
-                            && req.uri().path() == api::CAPTURES_PATH
-                        {
-                            let (status, body) = api::captures_response(&req, &store);
+                        let reply = if api::is_api_route(req.method(), req.uri().path()) {
+                            let (status, body) =
+                                api::respond(req, peer, &state, unix_now_ms()).await;
                             json_reply(status, &body)
                         } else if req.method() == Method::GET && req.uri().path() == "/healthz" {
                             json_reply(StatusCode::OK, &json!({"ok": true}))
@@ -573,15 +582,15 @@ async fn spawn_capture_api(addr: SocketAddr, store: Arc<Mutex<CaptureStore>>) {
 
 async fn handle_wiretap(
     req: Request<Incoming>,
+    peer: SocketAddr,
     provider: Option<Provider>,
-    secret: &str,
-    store: Arc<Mutex<CaptureStore>>,
+    state: &api::ApiState,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     if req.method() == Method::GET && req.uri().path() == "/healthz" {
         return Ok(json_reply(StatusCode::OK, &json!({"ok": true})));
     }
-    if req.method() == Method::GET && req.uri().path() == api::CAPTURES_PATH {
-        let (status, body) = api::captures_response(&req, &store);
+    if api::is_api_route(req.method(), req.uri().path()) {
+        let (status, body) = api::respond(req, peer, state, unix_now_ms()).await;
         return Ok(json_reply(status, &body));
     }
 
@@ -607,6 +616,7 @@ async fn handle_wiretap(
     };
 
     let provider = provider.or_else(|| Provider::detect(&headers));
+    let secret = state.secret.as_deref().unwrap_or_default();
     let verified = provider.is_some_and(|p| {
         verify_webhook(p, secret, &headers, &raw_body, now_ms / 1_000, 300).is_ok()
     });
@@ -629,7 +639,8 @@ async fn handle_wiretap(
         headers,
         raw_body,
     };
-    let recorded = store
+    let recorded = state
+        .store
         .lock()
         .map_err(|_| "capture store lock poisoned".to_owned())
         .and_then(|mut guard| guard.record(&record).map_err(|err| err.to_string()));
