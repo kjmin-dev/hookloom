@@ -7,14 +7,14 @@ mod server_process;
 mod simulate;
 mod stripe_api;
 mod tunnel;
+mod wiretap;
 
-use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use hookloom_core::simulate::{
@@ -23,10 +23,10 @@ use hookloom_core::simulate::{
 };
 use hookloom_core::{
     CaptureStore, CapturedDelivery, ChaosMode, HookloomError, Provider, build_chaos_schedule,
-    new_delivery_id, sign_webhook, verify_webhook,
+    sign_webhook,
 };
 use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -237,13 +237,20 @@ enum Command {
         /// Signature scheme to verify; detected from each delivery's headers when omitted.
         #[arg(long)]
         provider: Option<String>,
-        #[arg(
-            long,
-            env = "HOOKLOOM_WEBHOOK_SECRET",
-            hide_env_values = true,
-            default_value = "whsec_local_dev"
-        )]
-        secret: String,
+        /// Webhook signing secret to verify with. Without `--forward` it defaults to
+        /// `whsec_local_dev`, and a delivery signed with another one is answered with 401.
+        #[arg(long, env = "HOOKLOOM_WEBHOOK_SECRET", hide_env_values = true)]
+        secret: Option<String>,
+        /// Pass every delivery on to your app, byte for byte, and answer with its response, e.g.
+        /// `http://localhost:3000`. An origin alone keeps the path of the delivery.
+        #[arg(long, value_name = "URL")]
+        forward: Option<String>,
+        /// PEM file with extra CA certificates to trust for an `https://` forward target.
+        #[arg(long, requires = "forward")]
+        forward_ca: Option<PathBuf>,
+        /// Seconds to wait for your app before answering 504.
+        #[arg(long, default_value_t = 25)]
+        forward_timeout_sec: u64,
     },
     /// Attach to a self-hosted relay and forward its webhooks, byte-for-byte, to a local URL.
     Connect {
@@ -734,32 +741,57 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             listen,
             provider,
             secret,
+            forward,
+            forward_ca,
+            forward_timeout_sec,
         } => {
-            let p = provider.as_deref().map(parse_provider).transpose()?;
-            let state = Arc::new(api::ApiState {
-                store: Arc::new(Mutex::new(CaptureStore::open(&db)?)),
-                client: outbound::LazyClient::new(None),
-                secret: Some(secret).filter(|s| !s.is_empty()),
-                default_target: None,
-            });
+            let provider = provider.as_deref().map(parse_provider).transpose()?;
+            let target = forward
+                .as_deref()
+                .map(outbound::parse_target_url)
+                .transpose()?;
+            let secret = secret
+                .or_else(|| target.is_none().then(|| "whsec_local_dev".to_owned()))
+                .filter(|s| !s.is_empty());
+            let store = Arc::new(Mutex::new(CaptureStore::open(&db)?));
             let listener = TcpListener::bind(listen).await?;
+            let address = listener.local_addr()?;
+            if let Some(target) = &target
+                && wiretap::is_own_address(target, address)
+            {
+                return Err(format!(
+                    "--forward {target} is the address this wiretap listens on; pass your app's"
+                )
+                .into());
+            }
             println!(
-                "hookloom wiretap listening on http://{} (provider={})",
-                listener.local_addr()?,
-                p.map_or("auto-detect", Provider::as_str)
+                "hookloom wiretap listening on http://{address} (provider={}){}",
+                provider.map_or("auto-detect", Provider::as_str),
+                target
+                    .as_ref()
+                    .map_or_else(String::new, |target| format!(" -> {target}"))
             );
+            let state = Arc::new(wiretap::Wiretap {
+                api: api::ApiState {
+                    store,
+                    client: outbound::LazyClient::new(forward_ca),
+                    secret,
+                    default_target: target.clone(),
+                },
+                provider,
+                forward: target.map(|target| wiretap::Forward {
+                    target,
+                    timeout: Duration::from_secs(forward_timeout_sec.max(1)),
+                }),
+            });
 
             loop {
                 let (stream, peer) = listener.accept().await?;
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let svc = service_fn(move |req| {
-                        let state = Arc::clone(&state);
-                        async move { handle_wiretap(req, peer, p, &state).await }
-                    });
+                    let svc = service_fn(move |req| Arc::clone(&state).handle(req, peer));
                     let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(io, svc)
+                        .serve_connection(TokioIo::new(stream), svc)
                         .await;
                 });
             }
@@ -887,84 +919,6 @@ async fn spawn_console_api(addr: SocketAddr, state: Arc<api::ApiState>) {
             });
         }
     });
-}
-
-async fn handle_wiretap(
-    req: Request<Incoming>,
-    peer: SocketAddr,
-    provider: Option<Provider>,
-    state: &api::ApiState,
-) -> Result<Response<Full<Bytes>>, Infallible> {
-    if req.method() == Method::GET && req.uri().path() == "/healthz" {
-        return Ok(json_reply(StatusCode::OK, &json!({"ok": true})));
-    }
-    if api::is_api_route(req.method(), req.uri().path()) {
-        let (status, body) = api::respond(req, peer, state, unix_now_ms()).await;
-        return Ok(json_reply(status, &body));
-    }
-
-    let started = Instant::now();
-    let now_ms = unix_now_ms();
-    let method = req.method().as_str().to_owned();
-    let path = req.uri().path_and_query().map(ToString::to_string);
-    let mut headers = BTreeMap::new();
-    for (k, v) in req.headers() {
-        if let Ok(val) = v.to_str() {
-            headers.insert(k.as_str().to_owned(), val.to_owned());
-        }
-    }
-
-    let raw_body = match req.into_body().collect().await {
-        Ok(c) => c.to_bytes().to_vec(),
-        Err(_) => {
-            return Ok(json_reply(
-                StatusCode::BAD_REQUEST,
-                &json!({"error": "bad_body"}),
-            ));
-        }
-    };
-
-    let provider = provider.or_else(|| Provider::detect(&headers));
-    let secret = state.secret.as_deref().unwrap_or_default();
-    let verified = provider.is_some_and(|p| {
-        verify_webhook(p, secret, &headers, &raw_body, now_ms / 1_000, 300).is_ok()
-    });
-    let delivery_id = new_delivery_id(now_ms);
-    let status = if verified {
-        StatusCode::OK
-    } else {
-        StatusCode::UNAUTHORIZED
-    };
-
-    let record = CapturedDelivery {
-        delivery_id: delivery_id.clone(),
-        provider,
-        verified,
-        received_at_ms: now_ms,
-        method,
-        path,
-        target_status: Some(status.as_u16()),
-        target_duration_ms: Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)),
-        headers,
-        raw_body,
-    };
-    let recorded = state
-        .store
-        .lock()
-        .map_err(|_| "capture store lock poisoned".to_owned())
-        .and_then(|mut guard| guard.record(&record).map_err(|err| err.to_string()));
-    if let Err(err) = recorded {
-        eprintln!("hookloom: failed to record capture {delivery_id}: {err}");
-    }
-
-    Ok(json_reply(
-        status,
-        &json!({
-            "deliveryId": delivery_id,
-            "provider": provider.map(Provider::as_str),
-            "verified": verified,
-        }),
-    ))
 }
 
 fn seed_captures(store: &mut CaptureStore) -> Result<(), HookloomError> {

@@ -37,7 +37,7 @@ pub enum SignatureMode {
 #[serde(deny_unknown_fields)]
 pub struct ReplayRequest {
     pub delivery_id: String,
-    /// Defaults to the `connect --forward` URL. An origin keeps the captured path.
+    /// Defaults to the `--forward` URL. An origin keeps the captured path.
     #[serde(default)]
     pub target: Option<String>,
     pub signature: SignatureMode,
@@ -86,7 +86,9 @@ pub struct ReplayResult {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayError {
-    #[error("no target: pass `target`, or run `hookloom connect --forward <url>`")]
+    #[error(
+        "no target: pass `target`, or run `hookloom listen` or `connect` with `--forward <url>`"
+    )]
     NoTarget,
     #[error("{0}")]
     InvalidTarget(String),

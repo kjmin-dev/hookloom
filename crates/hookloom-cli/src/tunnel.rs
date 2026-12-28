@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{self, Message};
 
-use crate::outbound::{self, HttpClient, OutboundError};
+use crate::outbound::{self, Exchange, HttpClient, OutboundError};
 
 const USER_AGENT_VALUE: &str = concat!("hookloom/", env!("CARGO_PKG_VERSION"));
 
@@ -402,8 +402,18 @@ pub struct ForwardOutcome {
     pub error: Option<String>,
 }
 
+impl From<&Exchange> for ForwardOutcome {
+    fn from(exchange: &Exchange) -> Self {
+        Self {
+            status_code: exchange.status_code,
+            duration_ms: exchange.duration_ms,
+            error: exchange.error.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verification {
+pub enum Verification {
     Verified,
     Invalid,
     Unchecked,
@@ -499,7 +509,8 @@ fn spawn_delivery(
     });
 }
 
-fn log_delivery(
+/// One terminal line per forwarded delivery.
+pub fn log_delivery(
     method: &str,
     delivery_id: &str,
     provider: Option<Provider>,
@@ -541,11 +552,7 @@ pub async fn forward_delivery(
         config.forward_timeout,
     )
     .await;
-    ForwardOutcome {
-        status_code: exchange.status_code,
-        duration_ms: exchange.duration_ms,
-        error: exchange.error,
-    }
+    (&exchange).into()
 }
 
 fn unix_now_ms() -> i64 {
