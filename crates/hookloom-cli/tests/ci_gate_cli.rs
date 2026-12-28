@@ -33,6 +33,8 @@ struct State {
     orders: Mutex<HashMap<String, usize>>,
     customers: Mutex<BTreeSet<String>>,
     created: Mutex<usize>,
+    /// Background jobs not finished yet.
+    jobs: Arc<Mutex<usize>>,
 }
 
 fn now_sec() -> i64 {
@@ -55,6 +57,15 @@ fn event_key(provider: Provider, headers: &BTreeMap<String, String>, event: &Val
         .or_else(|| event["id"].as_str().map(str::to_owned))
         .or_else(|| event["event_id"].as_str().map(str::to_owned))
         .unwrap_or_else(|| format!("{}:{}", event["type"], event["data"]["conversation_id"]))
+}
+
+fn record(ledger: &str, key: &str) {
+    let mut ledger = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ledger)
+        .expect("ledger");
+    writeln!(ledger, "{key}").expect("ledger line");
 }
 
 async fn handle(fixture: &str, state: &State, req: Request<Incoming>) -> Response<Full<Bytes>> {
@@ -128,12 +139,7 @@ async fn handle(fixture: &str, state: &State, req: Request<Incoming>) -> Respons
         let mut created = state.created.lock().expect("created");
         *created += 1;
         if let Ok(path) = std::env::var("FIXTURE_LEDGER") {
-            let mut ledger = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .expect("ledger");
-            writeln!(ledger, "{key}").expect("ledger line");
+            record(&path, &key);
         }
         *created
     };
@@ -145,6 +151,37 @@ async fn handle(fixture: &str, state: &State, req: Request<Incoming>) -> Respons
         // Writes once per copy but always gives the same answer, like most Stripe examples.
         "silent-duplicates" => {
             create_order();
+            reply(StatusCode::OK, "{\"received\":true}".to_owned())
+        }
+        // Dedupes, and tells the sender so.
+        "reports-duplicates" => {
+            let new = state
+                .orders
+                .lock()
+                .expect("orders")
+                .insert(key, 1)
+                .is_none();
+            reply(StatusCode::OK, format!("{{\"duplicate\":{}}}", !new))
+        }
+        // Answers at once and lets a worker do the work, once per copy.
+        "queues-duplicates" => {
+            let ledger = std::env::var("FIXTURE_LEDGER").expect("ledger");
+            let pending = format!("{ledger}.pending");
+            let jobs = Arc::clone(&state.jobs);
+            {
+                let mut jobs = jobs.lock().expect("jobs");
+                *jobs += 1;
+                std::fs::write(&pending, "").expect("pending");
+            }
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
+                record(&ledger, &key);
+                let mut jobs = jobs.lock().expect("jobs");
+                *jobs -= 1;
+                if *jobs == 0 {
+                    std::fs::remove_file(&pending).expect("done");
+                }
+            });
             reply(StatusCode::OK, "{\"received\":true}".to_owned())
         }
         // Check-then-insert: concurrent copies pass the check together.
@@ -446,6 +483,56 @@ fn an_assertion_catches_duplicate_writes_that_responses_hide() {
     let clean = gate("correct", &dir.path().join("c"), true);
     assert_eq!(clean.code, Some(0), "{}", clean.stderr);
     assert_eq!(clean.check("assert")["status"], "passed");
+}
+
+/// Saying "duplicate" to a duplicate is not a regression.
+#[test]
+fn a_handler_that_reports_duplicates_passes_with_a_warning() {
+    let run = run_fixture("reports-duplicates", &[]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let storm = run.check("duplicate-storm");
+    assert_eq!(storm["status"], "passed");
+    assert_eq!(storm["warnings"].as_array().map(Vec::len), Some(7));
+    assert!(
+        run.stderr.contains("warning (7 event(s))"),
+        "{}",
+        run.stderr
+    );
+}
+
+/// A worker that writes twice does so after the last response.
+#[test]
+fn an_assertion_waits_for_background_work_to_settle() {
+    const NO_DUPLICATES: &str = r#"test -z "$(sort "$FIXTURE_LEDGER" | uniq -d)""#;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gate = |name: &str, extra: &[&str]| {
+        let port = free_port();
+        let ledger = dir.path().join(name);
+        std::fs::write(&ledger, "").expect("ledger");
+        let command = server_command("queues-duplicates", port);
+        let mut gate = gate_command(&command, Provider::Stripe, port);
+        gate.env("FIXTURE_LEDGER", &ledger)
+            .args(["--scenario", "payment-failure", "--assert", NO_DUPLICATES])
+            .args(extra);
+        finish(gate)
+    };
+    let caught = gate("a", &["--settle", r#"test ! -e "$FIXTURE_LEDGER.pending""#]);
+    assert_eq!(caught.code, Some(3), "{}", caught.stderr);
+    assert_eq!(caught.failed(), ["assert"]);
+    assert_eq!(caught.kinds("assert"), BTreeSet::from(["assertion_failed"]));
+
+    let stuck = gate(
+        "b",
+        &[
+            "--settle",
+            "echo 3 jobs left; false",
+            "--settle-timeout-sec",
+            "1",
+        ],
+    );
+    assert_eq!(stuck.code, Some(3), "{}", stuck.stderr);
+    assert_eq!(stuck.kinds("assert"), BTreeSet::from(["not_settled"]));
+    assert!(stuck.stderr.contains("3 jobs left"), "{}", stuck.stderr);
 }
 
 /// A handler that looks up its own data accepts events that carry it.

@@ -87,7 +87,7 @@ cargo run -p hookloom -- chaos run --db hookloom.db \
   --mode duplicate-storm --copies 32 --secret whsec_...
 ```
 
-캡처한 바이트를 그대로 두고 `--secret`으로 현재 시각 서명을 다시 만들어, 같은 이벤트의 사본들을 동시에 출발시킵니다. 이벤트별로 응답을 비교해서 5xx, 사본 간 응답 코드 차이, 응답 본문 차이(사본마다 새 주문 ID가 나오는 경우 등)가 있으면 발견 사항으로 보고하고 종료 코드 `3`으로 끝납니다. 재전송은 캡처된 HTTP 메서드를 유지하고, `--target`에 오리진만 주면(`http://localhost:3000`) 원래 전달된 경로로 보냅니다. 다른 모드로 `out-of-order`, `expired-timestamp`(15분 지난 서명을 받아들이면 실패), `latency-jitter`가 있고, `--json`은 전체 보고서를 출력합니다. 모드, 발견 사항, 종료 코드는 [설계 문서](docs/design.md#6-chaos-replay-executor)에 정리되어 있습니다.
+캡처한 바이트를 그대로 두고 `--secret`으로 현재 시각 서명을 다시 만들어, 같은 이벤트의 사본들을 동시에 출발시킵니다. 이벤트별로 응답을 비교해서 5xx, 사본 간 응답 코드 차이, 응답 본문 차이(사본마다 새 주문 ID가 나오는 경우 등)가 있으면 발견 사항으로 보고하고 종료 코드 `3`으로 끝납니다. 나머지 사본에 `{"duplicate":true}`로 답하는 것처럼 첫 사본의 응답만 다르면 경고로 표시합니다. 재전송은 캡처된 HTTP 메서드를 유지하고, `--target`에 오리진만 주면(`http://localhost:3000`) 원래 전달된 경로로 보냅니다. 다른 모드로 `out-of-order`, `expired-timestamp`(15분 지난 서명을 받아들이면 실패), `latency-jitter`가 있고, `--json`은 전체 보고서를 출력합니다. 모드, 발견 사항, 종료 코드는 [설계 문서](docs/design.md#6-chaos-replay-executor)에 정리되어 있습니다.
 
 ## 웹훅 라우트가 깨지면 빌드 실패시키기
 
@@ -117,6 +117,8 @@ fixtures: test/fixtures/refund.json
 
 ```yaml
 assert: node scripts/no-duplicate-payments.mjs
+# 워커가 기록한다면, 작업이 끝났는지 확인하는 방법을 지정합니다.
+settle: test "$(redis-cli llen webhooks)" = 0
 ```
 
 같은 검사를 어디서나 실행할 수 있습니다.

@@ -32,6 +32,7 @@ const SHARED_SECRET_ENV: &str = "HOOKLOOM_WEBHOOK_SECRET";
 /// Far outside every provider's replay window.
 const EXPIRED_BY_SEC: u64 = 900;
 const ASSERT_TIMEOUT: Duration = Duration::from_secs(120);
+const SETTLE_POLL: Duration = Duration::from_millis(200);
 const SERVER_LOG_LINES: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ValueEnum)]
@@ -68,8 +69,17 @@ pub struct GateConfig {
     pub seed: u64,
     pub skip: Vec<SkippableCheck>,
     pub assert: Option<String>,
+    pub settle: Option<Settle>,
     pub compare_bodies: bool,
     pub ready_timeout: Duration,
+    pub timeout: Duration,
+}
+
+/// How to know that work the handler left to the background is done.
+#[derive(Debug, Clone)]
+pub struct Settle {
+    /// Exits 0 once nothing is queued or in progress.
+    pub command: String,
     pub timeout: Duration,
 }
 
@@ -145,8 +155,11 @@ pub enum GateError {
         "--id {0}=… would make every check reuse one object, and a handler that already processed it would pass without being tested; pin only customer, price or product here"
     )]
     PinnedChainObject(&'static str),
-    #[error("cannot run the --assert command: {0}")]
-    Assert(std::io::Error),
+    #[error("cannot run `{command}`: {source}")]
+    Command {
+        command: String,
+        source: std::io::Error,
+    },
     #[error("interrupted")]
     Interrupted,
 }
@@ -174,6 +187,8 @@ pub struct CheckReport {
     /// What was tested, or why the check was skipped.
     pub summary: String,
     pub findings: Vec<GateFinding>,
+    /// Worth a look, but no reason to fail.
+    pub warnings: Vec<GateFinding>,
 }
 
 impl CheckReport {
@@ -188,7 +203,13 @@ impl CheckReport {
             status,
             summary,
             findings,
+            warnings: Vec::new(),
         }
+    }
+
+    fn with_warnings(mut self, warnings: Vec<GateFinding>) -> Self {
+        self.warnings = warnings;
+        self
     }
 
     fn skipped(check: &'static str, reason: impl Into<String>) -> Self {
@@ -197,6 +218,7 @@ impl CheckReport {
             status: CheckStatus::Skipped,
             summary: reason.into(),
             findings: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 }
@@ -373,14 +395,22 @@ impl Gate<'_> {
     async fn duplicate_storm(&self) -> Result<CheckReport, GateError> {
         let copies = self.config.copies;
         let mut findings = Vec::new();
+        let mut warnings = Vec::new();
         let mut events = 0;
         for chain in self.chains("duplicate-storm")? {
             for event in &chain.events {
                 events += 1;
                 let mode = ChaosMode::DuplicateStorm { copies };
-                let report = self
+                let mut report = self
                     .chaos(mode, self.config.seed, std::slice::from_ref(event))
                     .await?;
+                warnings.extend(std::mem::take(&mut report.warnings).into_iter().map(|w| {
+                    GateFinding {
+                        kind: w.kind.as_str(),
+                        event: w.source_delivery_id,
+                        detail: w.detail,
+                    }
+                }));
                 findings.extend(chaos_findings(report));
             }
         }
@@ -388,7 +418,8 @@ impl Gate<'_> {
             "duplicate-storm",
             format!("{events} events, {copies} concurrent copies each"),
             findings,
-        ))
+        )
+        .with_warnings(warnings))
     }
 
     /// Delivers every chain backwards, then shuffled. Backwards puts each event ahead of everything
@@ -563,7 +594,7 @@ impl Gate<'_> {
         }
         if let Some(command) = &self.config.assert {
             checks.push(if accepted {
-                run_assertion(command, server_env).await?
+                run_assertion(command, self.config.settle.as_ref(), server_env).await?
             } else {
                 CheckReport::skipped("assert", "the baseline failed")
             });
@@ -628,28 +659,83 @@ fn reordering_seed(chain: &Chain, seed: u64) -> Option<u64> {
     })
 }
 
-async fn run_assertion(
+/// Runs one of the user's commands as the server sees the world. `None` when it took too long.
+async fn run_command(
     command: &str,
-    server_env: &[(String, String)],
-) -> Result<CheckReport, GateError> {
+    env: &[(String, String)],
+    timeout: Duration,
+) -> Result<Option<std::process::Output>, GateError> {
     let mut shell = shell(command);
     shell
-        .envs(server_env.iter().map(|(k, v)| (k, v)))
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    let failure = match tokio::time::timeout(ASSERT_TIMEOUT, shell.output()).await {
-        Ok(output) => {
-            let output = output.map_err(GateError::Assert)?;
-            (!output.status.success()).then(|| {
-                let mut text = output.stdout;
-                text.extend_from_slice(&output.stderr);
-                let text = String::from_utf8_lossy(&text);
-                format!("{}: {}", output.status, text.trim())
-                    .trim_end_matches(": ")
-                    .to_owned()
-            })
+    match tokio::time::timeout(timeout, shell.output()).await {
+        Ok(output) => output.map(Some).map_err(|source| GateError::Command {
+            command: command.to_owned(),
+            source,
+        }),
+        Err(_) => Ok(None),
+    }
+}
+
+fn describe_failure(output: &std::process::Output) -> String {
+    let mut text = output.stdout.clone();
+    text.extend_from_slice(&output.stderr);
+    format!(
+        "{}: {}",
+        output.status,
+        String::from_utf8_lossy(&text).trim()
+    )
+    .trim_end_matches(": ")
+    .to_owned()
+}
+
+/// Repeats the `--settle` command until it succeeds. Returns why it never did.
+async fn wait_until_settled(
+    settle: &Settle,
+    env: &[(String, String)],
+) -> Result<Option<GateFinding>, GateError> {
+    let deadline = tokio::time::Instant::now() + settle.timeout;
+    let mut last = "it did not finish".to_owned();
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Some(output) = run_command(&settle.command, env, left).await? {
+            if output.status.success() {
+                return Ok(None);
+            }
+            last = describe_failure(&output);
         }
-        Err(_) => Some(format!("no result after {} s", ASSERT_TIMEOUT.as_secs())),
+        if tokio::time::Instant::now() + SETTLE_POLL >= deadline {
+            return Ok(Some(GateFinding {
+                kind: "not_settled",
+                event: "settle".to_owned(),
+                detail: format!(
+                    "`{}` did not succeed within {} s ({last}), so unfinished work could not be checked",
+                    settle.command,
+                    settle.timeout.as_secs()
+                ),
+            }));
+        }
+        tokio::time::sleep(SETTLE_POLL).await;
+    }
+}
+
+async fn run_assertion(
+    command: &str,
+    settle: Option<&Settle>,
+    server_env: &[(String, String)],
+) -> Result<CheckReport, GateError> {
+    let summary = format!("`{command}`");
+    if let Some(settle) = settle
+        && let Some(finding) = wait_until_settled(settle, server_env).await?
+    {
+        return Ok(CheckReport::ran("assert", summary, vec![finding]));
+    }
+    let failure = match run_command(command, server_env, ASSERT_TIMEOUT).await? {
+        Some(output) if output.status.success() => None,
+        Some(output) => Some(describe_failure(&output)),
+        None => Some(format!("no result after {} s", ASSERT_TIMEOUT.as_secs())),
     };
     let findings = failure
         .map(|detail| GateFinding {
@@ -659,7 +745,7 @@ async fn run_assertion(
         })
         .into_iter()
         .collect();
-    Ok(CheckReport::ran("assert", format!("`{command}`"), findings))
+    Ok(CheckReport::ran("assert", summary, findings))
 }
 
 /// Resolves on Ctrl-C, and on the SIGTERM a CI runner sends when a job is canceled.
@@ -803,6 +889,15 @@ pub fn render_report(report: &GateReport, asserted: bool) -> String {
                 check.findings.len() - SHOWN
             );
         }
+        if let Some(first) = check.warnings.first() {
+            let _ = writeln!(
+                out,
+                "        warning ({} event(s)): {}: {}",
+                check.warnings.len(),
+                first.event,
+                first.detail
+            );
+        }
     }
     let failed = report
         .checks
@@ -847,6 +942,7 @@ mod tests {
             seed: 42,
             skip: Vec::new(),
             assert: None,
+            settle: None,
             compare_bodies: true,
             ready_timeout: Duration::from_secs(1),
             timeout: Duration::from_secs(1),

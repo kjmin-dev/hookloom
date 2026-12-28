@@ -137,6 +137,8 @@ pub struct ChaosReport {
     pub deliveries: Vec<DeliveryResult>,
     pub timing: TimingSummary,
     pub findings: Vec<Finding>,
+    /// Differences that do not fail the run: see [`diff_responses`].
+    pub warnings: Vec<Finding>,
 }
 
 impl ChaosReport {
@@ -369,7 +371,7 @@ pub async fn run_chaos(
         max_dispatch_lateness_us: lateness_us,
         largest_group: group_sizes.values().copied().max().unwrap_or(0),
     };
-    let findings = diff_responses(config, &deliveries);
+    let (findings, warnings) = diff_responses(config, &deliveries);
     Ok(ChaosReport {
         mode: config.mode,
         target: config.target.to_string(),
@@ -384,6 +386,7 @@ pub async fn run_chaos(
         deliveries,
         timing,
         findings,
+        warnings,
     })
 }
 
@@ -403,8 +406,32 @@ fn status_histogram(items: &[&DeliveryResult]) -> String {
         .join(", ")
 }
 
-/// Compares the responses of every delivery that replayed one source capture.
-pub fn diff_responses(config: &ChaosRunConfig, deliveries: &[DeliveryResult]) -> Vec<Finding> {
+/// Whether one copy was accepted with one answer and all the others with another. That is how a
+/// handler that recognizes duplicates often looks (`{"received":true}`, then `{"duplicate":true}`),
+/// while one that repeats its work gives every copy an answer of its own. Two copies cannot tell
+/// these apart, so there must be at least three.
+fn only_first_copy_differs(config: &ChaosRunConfig, answered: &[&DeliveryResult]) -> bool {
+    let mut answers: BTreeMap<(u16, &str), usize> = BTreeMap::new();
+    for delivery in answered {
+        let body = if config.compare_bodies {
+            delivery.response_sha256.as_str()
+        } else {
+            ""
+        };
+        *answers.entry((delivery.status_code, body)).or_default() += 1;
+    }
+    answers.len() == 2
+        && answers.values().any(|copies| *copies == 1)
+        && answered.len() >= 3
+        && answered.iter().all(|d| (200..300).contains(&d.status_code))
+}
+
+/// Compares the responses of every delivery that replayed one source capture. Returns the findings
+/// and, separately, the differences that are no evidence of repeated work.
+pub fn diff_responses(
+    config: &ChaosRunConfig,
+    deliveries: &[DeliveryResult],
+) -> (Vec<Finding>, Vec<Finding>) {
     let mut by_source: BTreeMap<&str, Vec<&DeliveryResult>> = BTreeMap::new();
     for delivery in deliveries {
         by_source
@@ -414,6 +441,7 @@ pub fn diff_responses(config: &ChaosRunConfig, deliveries: &[DeliveryResult]) ->
     }
 
     let mut findings = Vec::new();
+    let mut warnings = Vec::new();
     for (source, items) in by_source {
         let mut push = |kind: FindingKind, detail: String| {
             findings.push(Finding {
@@ -482,7 +510,27 @@ pub fn diff_responses(config: &ChaosRunConfig, deliveries: &[DeliveryResult]) ->
             }
         }
 
-        if answered.len() > 1 {
+        if only_first_copy_differs(config, &answered) {
+            let mut samples: Vec<String> = answered
+                .iter()
+                .map(|d| format!("{} {}", d.status_code, d.response_preview))
+                .collect();
+            samples.sort_unstable();
+            samples.dedup();
+            warnings.push(Finding {
+                kind: if answered.iter().any(|d| d.status_code != answered[0].status_code) {
+                    FindingKind::StatusDivergence
+                } else {
+                    FindingKind::BodyDivergence
+                },
+                source_delivery_id: source.to_owned(),
+                detail: format!(
+                    "one copy got another answer than the other {}, as when a handler reports duplicates: {}",
+                    answered.len() - 1,
+                    samples.join(" | ")
+                ),
+            });
+        } else if answered.len() > 1 {
             let statuses: BTreeSet<u16> = answered.iter().map(|d| d.status_code).collect();
             if statuses.len() > 1 {
                 push(
@@ -521,7 +569,7 @@ pub fn diff_responses(config: &ChaosRunConfig, deliveries: &[DeliveryResult]) ->
         }
     }
     findings.sort_by(|a, b| (a.kind, &a.source_delivery_id).cmp(&(b.kind, &b.source_delivery_id)));
-    findings
+    (findings, warnings)
 }
 
 /// Human-readable report for the terminal.
@@ -571,6 +619,13 @@ pub fn render_report(report: &ChaosReport) -> String {
         report.timing.largest_group,
         report.timing.max_dispatch_lateness_us
     );
+    for warning in &report.warnings {
+        let _ = writeln!(
+            out,
+            "  warning: {}: {}",
+            warning.source_delivery_id, warning.detail
+        );
+    }
     if report.findings.is_empty() {
         let _ = writeln!(out, "PASS: no idempotency findings");
     } else {
@@ -766,6 +821,48 @@ mod tests {
         assert!(prepare(&stripe, &expired, 1_000).is_ok());
     }
 
+    fn findings_of(config: &ChaosRunConfig, deliveries: &[DeliveryResult]) -> Vec<Finding> {
+        diff_responses(config, deliveries).0
+    }
+
+    #[test]
+    fn a_handler_that_reports_duplicates_is_only_warned_about() {
+        let storm = config(ChaosMode::DuplicateStorm { copies: 4 }, Some("s"));
+        let copies = |answers: &[(u16, &str)]| -> Vec<DeliveryResult> {
+            answers
+                .iter()
+                .map(|(status, body)| result("del", *status, body))
+                .collect()
+        };
+        let kinds = |config: &ChaosRunConfig, answers: &[(u16, &str)]| {
+            let (findings, warnings) = diff_responses(config, &copies(answers));
+            let kinds = |list: Vec<Finding>| list.into_iter().map(|f| f.kind).collect::<Vec<_>>();
+            (kinds(findings), kinds(warnings))
+        };
+        let (body, status) = (FindingKind::BodyDivergence, FindingKind::StatusDivergence);
+
+        let reports = [(200, "dup"), (200, "dup"), (200, "new"), (200, "dup")];
+        assert_eq!(kinds(&storm, &reports), (vec![], vec![body]));
+        let accepted = [(202, ""), (204, ""), (204, "")];
+        assert_eq!(kinds(&storm, &accepted), (vec![], vec![status]));
+
+        // New work per copy, or too few copies to tell.
+        for repeats in [
+            &[(200, "1"), (200, "2"), (200, "3")][..],
+            &[(200, "1"), (200, "1"), (200, "2"), (200, "2")],
+            &[(200, "1"), (200, "2")],
+        ] {
+            assert_eq!(kinds(&storm, repeats), (vec![body], vec![]));
+        }
+        // Stripe keeps retrying a duplicate that is answered with anything but a 2xx.
+        let refuses = [(200, ""), (409, ""), (409, "")];
+        assert_eq!(kinds(&storm, &refuses), (vec![status], vec![]));
+
+        let mut status_only = storm.clone();
+        status_only.compare_bodies = false;
+        assert_eq!(kinds(&status_only, &reports), (vec![], vec![]));
+    }
+
     #[test]
     fn diffing_flags_server_errors_divergence_and_expired_acceptance() {
         let storm = config(ChaosMode::DuplicateStorm { copies: 3 }, Some("s"));
@@ -773,13 +870,13 @@ mod tests {
             result("del_ok", 200, r#"{"order":1}"#),
             result("del_ok", 200, r#"{"order":1}"#),
         ];
-        assert_eq!(diff_responses(&storm, &stable), Vec::<Finding>::new());
+        assert_eq!(findings_of(&storm, &stable), Vec::<Finding>::new());
 
         let racy = [
             result("del_racy", 200, r#"{"order":1}"#),
             result("del_racy", 500, "UNIQUE constraint failed"),
         ];
-        let kinds: Vec<FindingKind> = diff_responses(&storm, &racy)
+        let kinds: Vec<FindingKind> = findings_of(&storm, &racy)
             .into_iter()
             .map(|f| f.kind)
             .collect();
@@ -796,17 +893,17 @@ mod tests {
             result("del_naive", 200, r#"{"order":1}"#),
             result("del_naive", 200, r#"{"order":2}"#),
         ];
-        let findings = diff_responses(&storm, &naive);
+        let findings = findings_of(&storm, &naive);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].kind, FindingKind::BodyDivergence);
         let mut status_only = storm.clone();
         status_only.compare_bodies = false;
-        assert_eq!(diff_responses(&status_only, &naive), Vec::<Finding>::new());
+        assert_eq!(findings_of(&status_only, &naive), Vec::<Finding>::new());
 
         let mut unreachable = result("del_down", 502, "");
         unreachable.error = Some("target unreachable: connection refused".to_owned());
         assert_eq!(
-            diff_responses(&storm, &[unreachable])[0].kind,
+            findings_of(&storm, &[unreachable])[0].kind,
             FindingKind::TransportError
         );
         let rejected = [
@@ -814,7 +911,7 @@ mod tests {
             result("del_badsig", 400, "bad signature"),
         ];
         assert_eq!(
-            diff_responses(&storm, &rejected)[0].kind,
+            findings_of(&storm, &rejected)[0].kind,
             FindingKind::AllRejected
         );
 
@@ -823,11 +920,11 @@ mod tests {
             Some("s"),
         );
         assert_eq!(
-            diff_responses(&expired, &[result("del_old", 200, "ok")])[0].kind,
+            findings_of(&expired, &[result("del_old", 200, "ok")])[0].kind,
             FindingKind::AcceptedExpiredSignature
         );
         assert_eq!(
-            diff_responses(&expired, &[result("del_old", 400, "expired")]),
+            findings_of(&expired, &[result("del_old", 400, "expired")]),
             Vec::<Finding>::new()
         );
     }

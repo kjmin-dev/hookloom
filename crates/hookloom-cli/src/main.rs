@@ -164,6 +164,14 @@ enum Command {
         /// fails the gate. Use it to look for duplicate rows, which responses cannot reveal.
         #[arg(long, value_name = "COMMAND")]
         assert: Option<String>,
+        /// Shell command that exits 0 once your background jobs are done, e.g. when the queue is
+        /// empty and no worker is busy. It is repeated until then, before `--assert` runs. Without
+        /// it, an assertion runs before a worker had the chance to write anything twice.
+        #[arg(long, value_name = "COMMAND", requires = "assert")]
+        settle: Option<String>,
+        /// Seconds to wait for `--settle` to succeed.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+        settle_timeout_sec: u64,
         /// Compare only status codes across copies, not response bodies.
         #[arg(long)]
         status_only: bool,
@@ -581,6 +589,8 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             seed,
             skip,
             assert,
+            settle,
+            settle_timeout_sec,
             status_only,
             ca,
             ready_timeout_sec,
@@ -619,6 +629,10 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 seed,
                 skip,
                 assert,
+                settle: settle.map(|command| ci_gate::Settle {
+                    command,
+                    timeout: Duration::from_secs(settle_timeout_sec),
+                }),
                 compare_bodies: !status_only,
                 ready_timeout: Duration::from_secs(ready_timeout_sec.max(1)),
                 timeout: Duration::from_secs(timeout_sec.max(1)),

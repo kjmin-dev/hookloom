@@ -41,6 +41,9 @@ inputs:
   assert:
     description: Shell command to run after the checks while the server is up. A non-zero exit fails the build.
     default: ''
+  settle:
+    description: Shell command that exits 0 once your background jobs are done. Repeated until then, before assert runs.
+    default: ''
   copies:
     description: Concurrent copies of each event in the duplicate storm.
     default: '8'
@@ -95,6 +98,7 @@ runs:
         GATE_SET: ${{ inputs.set }}
         GATE_SKIP: ${{ inputs.skip }}
         GATE_ASSERT: ${{ inputs.assert }}
+        GATE_SETTLE: ${{ inputs.settle }}
         GATE_COPIES: ${{ inputs.copies }}
         GATE_SEED: ${{ inputs.seed }}
         GATE_STATUS_ONLY: ${{ inputs.status-only }}
