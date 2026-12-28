@@ -75,7 +75,7 @@ cargo run -p hookloom -- simulate stripe subscription-lifecycle \
   --set checkout.session.completed:data.object.client_reference_id=user_1
 ```
 
-`--api-version`의 기본값은 `2026-12-16.endive`이며, SDK가 고정한 버전을 지정합니다. Go와 .NET SDK는 릴리스 계열이 다른 이벤트를 거부합니다. 시나리오에 없는 이벤트는 `stripe events list`나 `hookloom export`(내 캡처)로 만든 파일을 `--fixture events.json`으로 보냅니다.
+`--api-version`의 기본값은 `2026-12-16.endive`이며, SDK가 고정한 버전을 지정합니다. Go와 .NET SDK는 릴리스 계열이 다른 이벤트를 거부합니다. 핸들러가 Stripe에서 객체를 조회한다면 `--stripe-api`를 추가하고 SDK가 `http://127.0.0.1:12111`을 쓰게 합니다. 시나리오에 없는 이벤트는 `stripe events list`나 `hookloom export`(내 캡처)로 만든 파일을 `--fixture events.json`으로 보냅니다.
 
 ## 캡처를 chaos 조건으로 재전송하기
 
@@ -122,6 +122,19 @@ crash-points: 3
 # 워커가 기록한다면, 작업이 끝났는지 확인하는 방법을 지정합니다.
 settle: test "$(redis-cli llen webhooks)" = 0
 ```
+
+핸들러가 Stripe에서 객체를 조회한다면, 시뮬레이션한 객체를 아는 API를 게이트가 띄우게 하고 그 주소(`STRIPE_API_BASE`)를 SDK에 넘깁니다.
+
+```yaml
+stripe-api: true
+```
+
+```js
+const api = process.env.STRIPE_API_BASE && new URL(process.env.STRIPE_API_BASE);
+const stripe = new Stripe(key, api ? { host: api.hostname, port: api.port, protocol: 'http' } : {});
+```
+
+이벤트마다 이 API를 실패시켜, 재시도했을 때 작업이 마무리되는지도 확인합니다.
 
 늦게 도착한 이벤트가 이기는 핸들러는 이렇게 실패합니다.
 

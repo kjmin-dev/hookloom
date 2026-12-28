@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 pub use fixture::Fixture;
 pub use overrides::{Override, check_overrides};
-pub use stripe::{ApiVersion, ObjectKind, PinnedId, StripeOptions};
+pub use stripe::{ApiObject, ApiVersion, ObjectKind, PinnedId, StripeOptions};
 
 use crate::{HookloomError, Provider, sign_webhook};
 
@@ -163,7 +163,7 @@ pub fn build_scenario(
         stripe: stripe_options,
         overrides,
     } = options;
-    let mut ids = Ids::new(*seed ^ fnv1a(provider.as_str()) ^ fnv1a(scenario).rotate_left(17));
+    let mut ids = Ids::for_scenario(provider, scenario, *seed);
     let specs = match (provider, scenario) {
         (Provider::Stripe, "subscription-lifecycle") => {
             stripe::subscription_lifecycle(&mut ids, stripe_options, *end_sec)
@@ -179,16 +179,7 @@ pub fn build_scenario(
         (Provider::Shopify, "order-lifecycle") => shopify_order(&mut ids),
         (Provider::ElevenLabs, "post-call") => elevenlabs_post_call(&mut ids),
         (Provider::ElevenLabs, "call-failure") => elevenlabs_call_failure(&mut ids),
-        _ => {
-            return Err(SimulateError::UnknownScenario {
-                provider: provider.as_str(),
-                scenario: scenario.to_owned(),
-                available: scenarios_for(provider)
-                    .map(|s| s.name)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            });
-        }
+        _ => return Err(unknown_scenario(provider, scenario)),
     };
 
     let count = specs.len() as i64;
@@ -208,6 +199,28 @@ pub fn build_scenario(
             })
         })
         .collect()
+}
+
+/// What the Stripe API returns about the chain [`build_scenario`] makes from the same arguments.
+/// Overrides are not applied: an object that an event carries is the event's to describe.
+pub fn stripe_api_objects(
+    scenario: &str,
+    options: &ScenarioOptions,
+) -> Result<Vec<ApiObject>, SimulateError> {
+    let mut ids = Ids::for_scenario(Provider::Stripe, scenario, options.seed);
+    stripe::api_objects(&mut ids, scenario, &options.stripe, options.end_sec)
+        .ok_or_else(|| unknown_scenario(Provider::Stripe, scenario))
+}
+
+fn unknown_scenario(provider: Provider, scenario: &str) -> SimulateError {
+    SimulateError::UnknownScenario {
+        provider: provider.as_str(),
+        scenario: scenario.to_owned(),
+        available: scenarios_for(provider)
+            .map(|s| s.name)
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
 }
 
 /// `body` as `provider` formats it: Stripe pretty-prints, the others send compact JSON.
@@ -858,6 +871,10 @@ struct Ids(u64);
 impl Ids {
     const fn new(seed: u64) -> Self {
         Self(seed)
+    }
+
+    fn for_scenario(provider: Provider, scenario: &str, seed: u64) -> Self {
+        Self::new(seed ^ fnv1a(provider.as_str()) ^ fnv1a(scenario).rotate_left(17))
     }
 
     fn next(&mut self) -> u64 {

@@ -35,8 +35,14 @@ inputs:
   set:
     description: Event fields to set, one [EVENT:]PATH=VALUE per line, e.g. checkout.session.completed:data.object.client_reference_id=user_1.
     default: ''
+  stripe-api:
+    description: Set to true to run a stand-in for the Stripe API that knows the simulated objects, for a handler that fetches them.
+    default: 'false'
+  stripe-api-env:
+    description: Variable your server reads the address of that API from, to pass to the Stripe SDK as the API base.
+    default: STRIPE_API_BASE
   skip:
-    description: Checks to leave out, one per line (duplicate-storm, twin-events, out-of-order, expired-timestamp, tampered-body, missing-signature).
+    description: Checks to leave out, one per line (duplicate-storm, twin-events, api-outage, out-of-order, expired-timestamp, tampered-body, missing-signature).
     default: ''
   assert:
     description: Shell command to run after the checks while the server is up. A non-zero exit fails the build.
@@ -102,6 +108,8 @@ runs:
         GATE_API_VERSION: ${{ inputs.api-version }}
         GATE_IDS: ${{ inputs.ids }}
         GATE_SET: ${{ inputs.set }}
+        GATE_STRIPE_API: ${{ inputs.stripe-api }}
+        GATE_STRIPE_API_ENV: ${{ inputs.stripe-api-env }}
         GATE_SKIP: ${{ inputs.skip }}
         GATE_ASSERT: ${{ inputs.assert }}
         GATE_STATE: ${{ inputs.state }}

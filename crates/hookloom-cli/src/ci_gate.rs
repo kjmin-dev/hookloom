@@ -5,12 +5,13 @@
 mod state;
 
 use std::fmt::Write as _;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use clap::ValueEnum;
 use hookloom_core::simulate::{
     Fixture, Override, ScenarioOptions, SimulateError, SimulatedEvent, StripeOptions,
-    build_scenario, check_overrides, scenarios_for,
+    build_scenario, check_overrides, scenarios_for, stripe_api_objects,
 };
 use hookloom_core::{
     CapturedDelivery, ChaosMode, HookloomError, Provider, SignedTimestamp, build_chaos_schedule,
@@ -23,6 +24,7 @@ use crate::chaos::{
 };
 use crate::outbound::{self, Exchange, HttpClient};
 use crate::server_process::{ServerError, ServerProcess, accepts_connections, shell};
+use crate::stripe_api::StripeApi;
 use state::Slots;
 
 /// Exit code when the server misbehaved (same meaning as `chaos run` and `simulate`).
@@ -46,6 +48,8 @@ pub enum SkippableCheck {
     DuplicateStorm,
     /// Stripe may send two events with different IDs for one change; they must take effect once.
     TwinEvents,
+    /// With `--stripe-api`: an event that arrives while the API fails must not get lost.
+    ApiOutage,
     /// A reversed or shuffled chain must not crash the handler, or leave it in another state.
     OutOfOrder,
     /// A correctly signed but 15-minute-old delivery must be rejected.
@@ -68,6 +72,7 @@ pub struct GateConfig {
     pub fixtures: Vec<Fixture>,
     pub stripe: StripeOptions,
     pub overrides: Vec<Override>,
+    pub stripe_api: Option<StripeApiConfig>,
     pub secret: SecretSource,
     /// Variables the server reads its signing secret from.
     pub secret_env: Vec<String>,
@@ -83,6 +88,13 @@ pub struct GateConfig {
     pub compare_bodies: bool,
     pub ready_timeout: Duration,
     pub timeout: Duration,
+}
+
+/// Where to run the stand-in for the Stripe API, and how the server learns its address.
+#[derive(Debug, Clone)]
+pub struct StripeApiConfig {
+    pub listen: SocketAddr,
+    pub env: String,
 }
 
 /// How to know that work the handler left to the background is done.
@@ -170,6 +182,8 @@ pub enum GateError {
         command: String,
         source: std::io::Error,
     },
+    #[error("cannot run the Stripe API stand-in at {0}: {1}")]
+    StripeApi(SocketAddr, std::io::Error),
     #[error("the --state command failed: {0}")]
     State(String),
     #[error("interrupted")]
@@ -267,6 +281,7 @@ struct Gate<'a> {
     end_sec: i64,
     /// What the server sees, for the user's commands.
     env: &'a [(String, String)],
+    api: Option<StripeApi>,
     /// From the baseline, one per chain.
     references: Vec<Reference>,
 }
@@ -304,12 +319,19 @@ impl Gate<'_> {
         };
         let scenarios = self.scenarios.iter().map(|scenario| {
             let events = build_scenario(self.config.provider, scenario, &options)?;
+            if let Some(api) = &self.api {
+                let objects = stripe_api_objects(scenario, &options)?;
+                api.add_chain(objects, events.iter().map(|event| event.body.as_slice()));
+            }
             self.chain(scenario, &events)
         });
         let fixtures = self.config.fixtures.iter().enumerate().map(|(i, fixture)| {
             // Two fixtures may hold the same events.
             let fresh = fixture.with_fresh_ids(id_seed.wrapping_add(i as u64));
             let events = fresh.events(options.end_sec, &options.overrides)?;
+            if let Some(api) = &self.api {
+                api.add_chain(Vec::new(), events.iter().map(|event| event.body.as_slice()));
+            }
             self.chain(&fixture.name, &events)
         });
         scenarios.chain(fixtures).collect()
@@ -517,6 +539,13 @@ impl Gate<'_> {
                 }
             }
         }
+        if self.config.provider == Provider::Stripe && statuses.iter().any(|s| *s >= 500) {
+            summary +=
+                "; if the handler looks up your own data, put that into the events (--set, --id)";
+            if self.api.is_none() {
+                summary += ", and if it fetches objects from Stripe, give it an API that has them (--stripe-api)";
+            }
+        }
         let mut warnings = Vec::new();
         if findings.is_empty() {
             (findings, warnings) = self.take_references(delivered).await?;
@@ -622,9 +651,6 @@ impl Gate<'_> {
     /// one change, two event IDs. Deduping on the event ID alone lets the second one through.
     async fn twin_events(&self) -> Result<CheckReport, GateError> {
         const CHECK: &str = "twin-events";
-        if self.config.provider != Provider::Stripe {
-            return Ok(CheckReport::skipped(CHECK, "only Stripe documents it"));
-        }
         if self.config.state.is_none() {
             return Ok(CheckReport::skipped(
                 CHECK,
@@ -646,6 +672,9 @@ impl Gate<'_> {
                         .into_bytes(),
                     ..event.clone()
                 };
+                if let Some(api) = &self.api {
+                    api.add_event(&twin.raw_body);
+                }
                 for (event, which) in [(event, "the first"), (&twin, "the second")] {
                     let exchange = self.send(event, |_, _| {}).await?;
                     if exchange.error.is_some() || !is_success(exchange.status_code) {
@@ -670,6 +699,99 @@ impl Gate<'_> {
             format!("{events} events, each followed by another with a new event ID"),
             findings,
         ))
+    }
+
+    /// Lets the Stripe API fail during each event, and redelivers the event if the handler asked for
+    /// that with anything but a 2xx. The deterministic counterpart of [`Self::crash_retry`]: work
+    /// that fails halfway must neither be lost nor be done twice.
+    async fn api_outage(&self) -> Result<CheckReport, GateError> {
+        const CHECK: &str = "api-outage";
+        let Some(api) = &self.api else {
+            return Ok(CheckReport::skipped(CHECK, "needs --stripe-api"));
+        };
+        let mut findings = Vec::new();
+        let mut delivered = Vec::new();
+        let (mut events, mut affected) = (0, 0);
+        for chain in self.chains(CHECK)? {
+            for event in &chain.events {
+                events += 1;
+                let before = api.usage().requests;
+                api.set_outage(true);
+                let mut exchange = self.send(event, |_, _| {}).await?;
+                api.set_outage(false);
+                let asked = api.usage().requests > before;
+                affected += usize::from(asked);
+                if asked && !is_success(exchange.status_code) {
+                    exchange = self.send(event, |_, _| {}).await?;
+                }
+                if exchange.error.is_some() || !is_success(exchange.status_code) {
+                    findings.push(GateFinding {
+                        kind: "retry_rejected",
+                        event: event.delivery_id.clone(),
+                        detail: format!(
+                            "redelivered after an outage of the Stripe API, it got {}",
+                            describe(&exchange)
+                        ),
+                    });
+                }
+            }
+            delivered.push(Delivered::new(
+                "an outage of the Stripe API during each event",
+                chain,
+            ));
+        }
+        if affected == 0 {
+            return Ok(CheckReport::skipped(
+                CHECK,
+                "the handler did not call the Stripe API before it answered",
+            ));
+        }
+        findings.extend(self.compare_state(&delivered).await?);
+        Ok(CheckReport::ran(
+            CHECK,
+            format!("the API failed during {affected} of {events} events"),
+            findings,
+        ))
+    }
+
+    /// Requests the stand-in could not answer explain failures elsewhere, and are gaps in the test
+    /// even when nothing failed.
+    fn api_usage(&self, api: &StripeApi) -> CheckReport {
+        let usage = api.usage();
+        let mut notes: Vec<String> = usage.notes().collect();
+        if usage.requests == 0 {
+            notes.push(format!(
+                "the server never called it; pass ${} to your Stripe SDK as the API base",
+                self.config
+                    .stripe_api
+                    .as_ref()
+                    .map_or("STRIPE_API_BASE", |api| &api.env)
+            ));
+        }
+        CheckReport::ran(
+            "stripe-api",
+            format!("{} requests from your server", usage.requests),
+            Vec::new(),
+        )
+        .with_warnings(
+            notes
+                .into_iter()
+                .map(|detail| GateFinding {
+                    kind: "stripe_api_gap",
+                    event: "Stripe API".to_owned(),
+                    detail,
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether the check means anything for this provider and configuration.
+    fn applies(&self, check: SkippableCheck) -> bool {
+        match check {
+            SkippableCheck::TwinEvents => self.config.provider == Provider::Stripe,
+            SkippableCheck::ApiOutage => self.api.is_some(),
+            _ => true,
+        }
     }
 
     /// Kills the server while it handles an event, starts it again, and redelivers the event as the
@@ -828,6 +950,7 @@ impl Gate<'_> {
         match check {
             SkippableCheck::DuplicateStorm => self.duplicate_storm().await,
             SkippableCheck::TwinEvents => self.twin_events().await,
+            SkippableCheck::ApiOutage => self.api_outage().await,
             SkippableCheck::OutOfOrder => self.out_of_order().await,
             SkippableCheck::ExpiredTimestamp => self.expired_timestamp().await,
             SkippableCheck::TamperedBody => {
@@ -857,6 +980,9 @@ impl Gate<'_> {
         let accepted = baseline.status == CheckStatus::Passed;
         let mut checks = vec![baseline];
         for check in SkippableCheck::value_variants() {
+            if !self.applies(*check) {
+                continue;
+            }
             let name = check_name(*check);
             checks.push(if !accepted {
                 CheckReport::skipped(name, "the baseline failed")
@@ -872,6 +998,9 @@ impl Gate<'_> {
             } else {
                 CheckReport::skipped("crash-retry", "the baseline failed")
             });
+        }
+        if let Some(api) = &self.api {
+            checks.push(self.api_usage(api));
         }
         if !accepts_connections(&self.config.url).await {
             checks.push(CheckReport::ran(
@@ -931,6 +1060,7 @@ fn check_name(check: SkippableCheck) -> &'static str {
     match check {
         SkippableCheck::DuplicateStorm => "duplicate-storm",
         SkippableCheck::TwinEvents => "twin-events",
+        SkippableCheck::ApiOutage => "api-outage",
         SkippableCheck::OutOfOrder => "out-of-order",
         SkippableCheck::ExpiredTimestamp => "expired-timestamp",
         SkippableCheck::TamperedBody => "tampered-body",
@@ -1112,6 +1242,16 @@ pub async fn run_gate(client: &HttpClient, config: &GateConfig) -> Result<GateRe
     for name in &config.secret_env {
         env.push((name.clone(), config.secret.value().to_owned()));
     }
+    let api = match &config.stripe_api {
+        Some(StripeApiConfig { listen, env: name }) => {
+            let api = StripeApi::start(*listen)
+                .await
+                .map_err(|err| GateError::StripeApi(*listen, err))?;
+            env.push((name.clone(), api.base_url()));
+            Some(api)
+        }
+        None => None,
+    };
     let mut gate = Gate {
         config,
         client,
@@ -1119,6 +1259,7 @@ pub async fn run_gate(client: &HttpClient, config: &GateConfig) -> Result<GateRe
         run_id: unix_now_ms() as u64,
         end_sec: unix_now_ms() / 1_000,
         env: &env,
+        api,
         references: Vec::new(),
     };
     // Reject a bad scenario, override or secret before starting anything.
@@ -1264,6 +1405,7 @@ mod tests {
             fixtures: Vec::new(),
             stripe: StripeOptions::default(),
             overrides: Vec::new(),
+            stripe_api: None,
             secret: SecretSource::BuiltIn,
             secret_env: vec![default_secret_env(provider)],
             copies: 4,
@@ -1289,6 +1431,7 @@ mod tests {
             run_id,
             end_sec: 1_764_590_000,
             env: &[],
+            api: None,
             references: Vec::new(),
         })
     }
