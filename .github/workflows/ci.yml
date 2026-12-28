@@ -61,3 +61,41 @@ jobs:
       - run: mise run e2e:tunnel
         env:
           WRANGLER_SEND_METRICS: 'false'
+
+  # Uses the published action as another repository would, on a plain runner without mise.
+  ci-gate-action:
+    name: CI gate action (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - name: A correct handler passes
+        uses: ./
+        with:
+          command: node fixtures/ci-gate/handler.mjs
+          provider: stripe
+      - name: A handler that repeats side effects
+        id: duplicates
+        continue-on-error: true
+        uses: ./
+        with:
+          command: REGRESSION=duplicates node fixtures/ci-gate/handler.mjs
+          provider: stripe
+      - name: A handler that skips signature checks
+        id: unverified
+        continue-on-error: true
+        uses: ./
+        with:
+          command: REGRESSION=unverified node fixtures/ci-gate/handler.mjs
+          provider: stripe
+      - name: Both regressions failed the build with findings
+        env:
+          RESULTS: >-
+            ${{ steps.duplicates.outcome }}:${{ steps.duplicates.outputs.exit-code }}
+            ${{ steps.unverified.outcome }}:${{ steps.unverified.outputs.exit-code }}
+        run: |
+          echo "$RESULTS"
+          test "$RESULTS" = "failure:3 failure:3"

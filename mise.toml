@@ -29,8 +29,8 @@ description = "Verify relative Markdown links and heading anchors"
 run = "node scripts/docs-links.mjs"
 
 [tasks."check:workflows"]
-description = "Validate GitHub Actions workflows with actionlint"
-run = "actionlint"
+description = "Validate GitHub Actions workflows and the ci-gate action scripts"
+run = ["actionlint", "shellcheck scripts/ci-gate-action/*.sh"]
 
 [tasks."check:js"]
 description = "Format-check, lint, type-check, test, and build TypeScript packages, worker, and console"

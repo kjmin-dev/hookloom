@@ -12,13 +12,13 @@
 
 ## 구성
 
-| 경로                   | 스택                                                | 역할                                                                                                              |
-| ---------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `crates/hookloom-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | 8개 프로바이더 상수 시간 HMAC 서명·검증, `CaptureStore`, 카오스 플래너, 시뮬레이션 시나리오                       |
-| `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` CLI 및 로컬 HTTP 와이어탭 (`listen`, `connect`, `simulate`, `chaos plan`, `chaos run`, `sign`, `seed`) |
-| `packages/codegen`     | TypeScript 7.1 (`tsrs`)                             | `@hookloom/codegen` 다중 샘플 Zod 스키마 추론기 및 Vitest 멱등성 회귀 테스트 생성기                               |
-| `apps/relay-worker`    | Cloudflare Workers, Durable Objects, TypeScript 7.1 | 원클릭 셀프호스트 WebSocket 엣지 릴레이                                                                           |
-| `apps/console`         | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | 웹훅 캡처 보트, 페이로드 편집·재서명 재전송, 실시간 Zod/Vitest 코드젠 프리뷰, 응답 지연 차트 콘솔                 |
+| 경로                   | 스택                                                | 역할                                                                                                                         |
+| ---------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `crates/hookloom-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | 8개 프로바이더 상수 시간 HMAC 서명·검증, `CaptureStore`, 카오스 플래너, 시뮬레이션 시나리오                                  |
+| `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` CLI 및 로컬 HTTP 와이어탭 (`listen`, `connect`, `simulate`, `chaos plan`, `chaos run`, `ci-gate`, `sign`, `seed`) |
+| `packages/codegen`     | TypeScript 7.1 (`tsrs`)                             | `@hookloom/codegen` 다중 샘플 Zod 스키마 추론기 및 Vitest 멱등성 회귀 테스트 생성기                                          |
+| `apps/relay-worker`    | Cloudflare Workers, Durable Objects, TypeScript 7.1 | 원클릭 셀프호스트 WebSocket 엣지 릴레이                                                                                      |
+| `apps/console`         | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | 웹훅 캡처 보트, 페이로드 편집·재서명 재전송, 실시간 Zod/Vitest 코드젠 프리뷰, 응답 지연 차트 콘솔                            |
 
 ## 시작하기
 
@@ -76,6 +76,33 @@ cargo run -p hookloom -- chaos run --db hookloom.db \
 ```
 
 캡처한 바이트를 그대로 두고 `--secret`으로 현재 시각 서명을 다시 만들어, 같은 이벤트의 사본들을 동시에 출발시킵니다. 이벤트별로 응답을 비교해서 5xx, 사본 간 응답 코드 차이, 응답 본문 차이(사본마다 새 주문 ID가 나오는 경우 등)가 있으면 발견 사항으로 보고하고 종료 코드 `3`으로 끝납니다. 재전송은 캡처된 HTTP 메서드를 유지하고, `--target`에 오리진만 주면(`http://localhost:3000`) 원래 전달된 경로로 보냅니다. 다른 모드로 `out-of-order`, `expired-timestamp`(15분 지난 서명을 받아들이면 실패), `latency-jitter`가 있고, `--json`은 전체 보고서를 출력합니다. 모드, 발견 사항, 종료 코드는 [설계 문서](docs/design.md#6-chaos-replay-executor)에 정리되어 있습니다.
+
+## 웹훅 라우트가 깨지면 빌드 실패시키기
+
+GitHub Actions 작업에서 설치와 빌드 단계 뒤에 추가합니다.
+
+```yaml
+- uses: kjmin-dev/hookloom@main
+  with:
+    command: npm start
+    provider: stripe
+```
+
+서버를 띄우고 `http://localhost:3000/webhooks/stripe`로 서명된 모의 Stripe 이벤트를 보냅니다. 순서대로, 동시 중복으로, 순서를 바꿔서, 만료된 서명으로, 변조해서, 서명 없이 보냅니다. 라우트가 5xx를 내거나, 같은 이벤트의 사본에 다르게 답하거나, 위조된 요청을 받아들이면 단계가 실패합니다. 서명 시크릿은 서버에 `STRIPE_WEBHOOK_SECRET`으로 전달되며, 주소나 변수 이름이 다르면 `url`과 `secret-env`로 지정합니다. 아직 태그된 릴리스가 없으므로, 빌드를 재현할 수 있게 하려면 `main` 대신 커밋 SHA로 고정합니다.
+
+두 번 기록하고도 `200`으로 답하는 핸들러는 응답만으로 찾을 수 없습니다. 데이터를 확인하는 명령을 함께 지정합니다.
+
+```yaml
+assert: node scripts/no-duplicate-payments.mjs
+```
+
+같은 검사를 어디서나 실행할 수 있습니다.
+
+```sh
+cargo run -p hookloom -- ci-gate --target "npm start" --provider stripe
+```
+
+검사 항목, 옵션, 종료 코드는 [설계 문서](docs/design.md#9-ci-gate)에 정리되어 있습니다.
 
 ## 콘솔에서 페이로드를 고쳐 재전송하기
 

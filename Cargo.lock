@@ -507,6 +507,7 @@ dependencies = [
  "hyper-util",
  "rcgen",
  "rusqlite",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",

@@ -78,6 +78,20 @@ pub enum FindingKind {
     AllRejected,
 }
 
+impl FindingKind {
+    /// The `snake_case` name used in JSON reports.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ServerError => "server_error",
+            Self::StatusDivergence => "status_divergence",
+            Self::BodyDivergence => "body_divergence",
+            Self::AcceptedExpiredSignature => "accepted_expired_signature",
+            Self::TransportError => "transport_error",
+            Self::AllRejected => "all_rejected",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Finding {
     pub kind: FindingKind,
@@ -260,7 +274,7 @@ fn prepare(
         .collect()
 }
 
-fn preview(body: &[u8]) -> String {
+pub fn preview(body: &[u8]) -> String {
     const MAX: usize = 160;
     let text = String::from_utf8_lossy(&body[..body.len().min(MAX)]).into_owned();
     if body.len() > MAX {
@@ -562,14 +576,12 @@ pub fn render_report(report: &ChaosReport) -> String {
     } else {
         let _ = writeln!(out, "FAIL: {} finding(s)", report.findings.len());
         for finding in &report.findings {
-            let kind = serde_json::to_value(finding.kind)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "  [{kind}] {}: {}",
-                finding.source_delivery_id, finding.detail
+                "  [{}] {}: {}",
+                finding.kind.as_str(),
+                finding.source_delivery_id,
+                finding.detail
             );
         }
     }

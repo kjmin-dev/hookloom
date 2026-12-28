@@ -15,7 +15,7 @@ Hookloom captures exact raw webhook payload bytes before any JSON re-serializati
 | Path                   | Stack                                               | Purpose                                                                                                                      |
 | ---------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `crates/hookloom-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | Constant-time RFC 2104 HMAC signers/verifiers, `CaptureStore`, `TunnelEnvelope`, and seeded `ChaosPlanner`                   |
-| `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` single binary (`listen`, `connect`, `simulate`, `chaos plan`, `chaos run`, `sign`, `seed`)                        |
+| `crates/hookloom-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `hookloom` single binary (`listen`, `connect`, `simulate`, `chaos plan`, `chaos run`, `ci-gate`, `sign`, `seed`)             |
 | `packages/codegen`     | TypeScript 7.1 (`tsrs`)                             | `@hookloom/codegen` multi-sample JSON -> Zod schema compiler and Vitest idempotency suite generator                          |
 | `apps/relay-worker`    | Cloudflare Workers, Durable Objects, TypeScript 7.1 | Self-hostable edge relay: `/ingest/:endpointId` ingress, `/connect/:endpointId` token-gated CLI WebSocket                    |
 | `apps/console`         | React 19, Vite 8, Tailwind v4, `@lumen-ticks/core`  | Capture vault inspector, payload editor with re-signed replay, live Zod/Vitest codegen previewer, and endpoint latency chart |
@@ -86,6 +86,33 @@ cargo run -p hookloom -- chaos run --db hookloom.db \
 ```
 
 The exact captured bytes are re-signed with `--secret` at the current timestamp and released through a barrier, so all copies of an event arrive together. Responses are diffed per event: a 5xx, different statuses, or different bodies across copies (a new order ID per copy, for example) are findings, and the command exits `3`. Replays keep the captured HTTP method, and a `--target` that is only an origin (`http://localhost:3000`) sends each replay to the path it was originally delivered to. Other modes are `out-of-order`, `expired-timestamp` (fails if a 15-minute-old signature is accepted) and `latency-jitter`; `--json` prints the full report. Modes, findings and exit codes are specified in [docs/design.md](docs/design.md#6-chaos-replay-executor).
+
+## Fail the build when a webhook route regresses
+
+Add the gate to a GitHub Actions job, after your install and build steps:
+
+```yaml
+- uses: kjmin-dev/hookloom@main
+  with:
+    command: npm start
+    provider: stripe
+```
+
+It starts your server and sends signed, simulated Stripe events to `http://localhost:3000/webhooks/stripe`: in order, as concurrent duplicates, out of order, expired, tampered with, and unsigned. The step fails when the route crashes, answers copies of one event differently, or accepts a forgery. Your server receives the signing secret as `STRIPE_WEBHOOK_SECRET`; set `url` and `secret-env` if yours differ. There is no tagged release yet, so pin a commit SHA instead of `main` to keep builds reproducible.
+
+Responses alone cannot show a handler that writes twice and still answers `200`. Give the gate a command that checks your data:
+
+```yaml
+assert: node scripts/no-duplicate-payments.mjs
+```
+
+The same check runs anywhere:
+
+```sh
+cargo run -p hookloom -- ci-gate --target "npm start" --provider stripe
+```
+
+The checks, options and exit codes are specified in [docs/design.md](docs/design.md#9-ci-gate).
 
 ## Chaos Studio console
 

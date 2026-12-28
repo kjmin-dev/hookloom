@@ -4,15 +4,17 @@
 
 ## Directory map
 
-| Path                   | Ownership                                                                                                                                                                     |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `crates/hookloom-core` | RFC 2104 HMAC-SHA256, constant-time comparison, provider header signers/verifiers, `ChaosPlanner`, `TunnelEnvelope`, SQLite `CaptureStore`, and `simulate` scenario templates |
-| `crates/hookloom-cli`  | `hookloom` CLI: local HTTP wiretap, `connect` tunnel client, `chaos run` replay executor, `simulate` event chains, and the console's capture and replay API                   |
-| `packages/codegen`     | `@hookloom/codegen`: multi-sample JSON schema merger, Zod code emitter, and Vitest idempotency test suite generator                                                           |
-| `apps/relay-worker`    | `@hookloom/relay-worker`: Cloudflare Worker + Durable Object WebSocket tunnel relay                                                                                           |
-| `apps/console`         | `@hookloom/console`: interactive capture, edit-and-replay, chaos, and codegen UI                                                                                              |
-| `docs/design.md`       | Canonical cryptographic, raw-byte, tunnel, and chaos design                                                                                                                   |
-| `fixtures/tunnel`      | Wire-format fixtures for `TunnelEnvelope`; the Rust and TypeScript tests both check against them                                                                              |
+| Path                   | Ownership                                                                                                                                                                                               |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/hookloom-core` | RFC 2104 HMAC-SHA256, constant-time comparison, provider header signers/verifiers, `ChaosPlanner`, `TunnelEnvelope`, SQLite `CaptureStore`, and `simulate` scenario templates                           |
+| `crates/hookloom-cli`  | `hookloom` CLI: local HTTP wiretap, `connect` tunnel client, `chaos run` replay executor, `simulate` event chains, the `ci-gate` server supervisor and checks, and the console's capture and replay API |
+| `packages/codegen`     | `@hookloom/codegen`: multi-sample JSON schema merger, Zod code emitter, and Vitest idempotency test suite generator                                                                                     |
+| `apps/relay-worker`    | `@hookloom/relay-worker`: Cloudflare Worker + Durable Object WebSocket tunnel relay                                                                                                                     |
+| `apps/console`         | `@hookloom/console`: interactive capture, edit-and-replay, chaos, and codegen UI                                                                                                                        |
+| `docs/design.md`       | Canonical cryptographic, raw-byte, tunnel, and chaos design                                                                                                                                             |
+| `fixtures/tunnel`      | Wire-format fixtures for `TunnelEnvelope`; the Rust and TypeScript tests both check against them                                                                                                        |
+| `fixtures/ci-gate`     | Reference webhook handler that CI runs the GitHub Action against                                                                                                                                        |
+| `action.yml`           | Composite GitHub Action around `hookloom ci-gate`; its scripts are in `scripts/ci-gate-action`                                                                                                          |
 
 ## Engineering invariants
 
