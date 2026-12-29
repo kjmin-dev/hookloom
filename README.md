@@ -104,11 +104,11 @@ Make Stripe events match your backend, so that it finds the user and the price i
 webhook-testkit simulate stripe subscription-lifecycle \
   --target http://localhost:3000/webhooks/stripe --secret whsec_dev \
   --api-version 2025-02-24.acacia \
-  --id price=price_1Abc \
+  --price price.json \
   --set checkout.session.completed:data.object.client_reference_id=user_1
 ```
 
-`--api-version` defaults to `2026-12-16.endive`. Use the version your SDK is pinned to: the Go and .NET SDKs reject events from another release train. If your handler fetches objects from Stripe, add `--api` and point your SDK at `http://127.0.0.1:12111`.
+`--api-version` defaults to `2026-12-16.endive`. Use the version your SDK is pinned to: the Go and .NET SDKs reject events from another release train. `--price` is a Price object as `stripe prices retrieve price_1Abc` prints it: every event and the stand-in for the API then have its ID, amount, currency, billing period and metadata. To change only the amount, use `--amount 9900 --currency krw`; to change only the ID, `--id price=price_1Abc`. If your handler fetches objects from Stripe, add `--api` and point your SDK at `http://127.0.0.1:12111`.
 
 Toss Payments and PortOne tell you to look a payment up before you trust its amount. `--api` answers those requests too, and the payment can be for an order in your database:
 
@@ -149,7 +149,7 @@ If your handler looks up its own data, put that data into the events. All of the
 
 ```yaml
 api-version: 2025-02-24.acacia
-ids: price=price_1Abc
+prices: test/fixtures/price.json
 set: |
   checkout.session.completed:data.object.client_reference_id=user_1
   customer.subscription.*:data.object.metadata.userId=user_1

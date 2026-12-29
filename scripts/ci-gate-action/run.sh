@@ -23,12 +23,14 @@ add_each() {
 add_each --scenario "$GATE_SCENARIOS"
 add_each --fixture "$GATE_FIXTURES"
 add_each --id "$GATE_IDS"
+add_each --price "$GATE_PRICES"
 add_each --set "$GATE_SET"
 add_each --secret-env "$GATE_SECRET_ENV"
 add_each --skip "$GATE_SKIP"
 
 if [[ -n $GATE_API_VERSION ]]; then args+=(--api-version "$GATE_API_VERSION"); fi
 if [[ -n $GATE_AMOUNT ]]; then args+=(--amount "$GATE_AMOUNT"); fi
+if [[ -n $GATE_CURRENCY ]]; then args+=(--currency "$GATE_CURRENCY"); fi
 if [[ $GATE_API == true ]]; then args+=(--api); fi
 if [[ -n $GATE_API_ENV ]]; then args+=(--api-env "$GATE_API_ENV"); fi
 if [[ -n $GATE_PREPARE ]]; then args+=(--prepare "$GATE_PREPARE"); fi

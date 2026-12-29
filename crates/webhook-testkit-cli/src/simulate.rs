@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use http::Uri;
 use serde::Serialize;
-use webhook_testkit_core::simulate::{self, Fixture, SCENARIOS, SimulatedEvent};
+use webhook_testkit_core::simulate::{self, Fixture, SCENARIOS, SimulatedEvent, StripePrice};
 use webhook_testkit_core::{
     CaptureStore, CapturedDelivery, Provider, TestkitError, new_delivery_id,
 };
@@ -67,6 +67,13 @@ pub fn read_fixture(
         .file_stem()
         .map_or_else(|| "fixture".into(), std::ffi::OsStr::to_string_lossy);
     Ok(Fixture::parse(provider, &name, &json)?)
+}
+
+/// Reads a `--price` file.
+pub fn read_price(path: &Path) -> Result<StripePrice, Box<dyn std::error::Error>> {
+    let json = std::fs::read(path)
+        .map_err(|err| format!("cannot read price {}: {err}", path.display()))?;
+    Ok(StripePrice::parse(&path.display().to_string(), &json)?)
 }
 
 /// The captured events of one provider, for `webhook-testkit export`. `provider` is only needed

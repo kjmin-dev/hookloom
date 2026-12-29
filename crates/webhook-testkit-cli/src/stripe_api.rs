@@ -59,10 +59,26 @@ impl Backend for Store {
         for object in objects {
             self.put(object.value, object.expandable);
         }
+        let mut nested = BTreeMap::new();
         for body in events {
             if let Ok(event) = serde_json::from_slice::<Value>(body) {
-                self.update(event["data"]["object"].clone());
+                let object = &event["data"]["object"];
+                self.known_inside(object, &mut nested);
+                self.update(object.clone());
                 self.update(event);
+            }
+        }
+        // Not only what the events are about: a price is the same one inside a subscription, on
+        // its own, and in a list of line items, even if `--set` changed it in the event.
+        for object in nested.values() {
+            self.update(object.clone());
+        }
+        for object in self.objects.values_mut() {
+            if object.value["object"] != "event" {
+                replace_nested(&mut object.value, &nested);
+            }
+            for list in object.expandable.values_mut() {
+                replace_nested(list, &nested);
             }
         }
     }
@@ -111,6 +127,21 @@ impl Store {
     fn put(&mut self, value: Value, expandable: Map<String, Value>) {
         if let Some(id) = value["id"].as_str().map(str::to_owned) {
             self.objects.insert(id, ApiObject { value, expandable });
+        }
+    }
+
+    /// Collects the objects inside `value` that are also known on their own.
+    fn known_inside(&self, value: &Value, found: &mut BTreeMap<String, Value>) {
+        for child in children(value) {
+            self.known_inside(child, found);
+            if let Some(id) = child["id"].as_str()
+                && self
+                    .objects
+                    .get(id)
+                    .is_some_and(|known| known.value["object"] == child["object"])
+            {
+                found.insert(id.to_owned(), child.clone());
+            }
         }
     }
 
@@ -320,6 +351,30 @@ impl Store {
     }
 }
 
+fn children(value: &Value) -> Box<dyn Iterator<Item = &Value> + '_> {
+    match value {
+        Value::Object(map) => Box::new(map.values()),
+        Value::Array(items) => Box::new(items.iter()),
+        _ => Box::new(std::iter::empty()),
+    }
+}
+
+/// Replaces the objects inside `value` by those of the same ID and type.
+fn replace_nested(value: &mut Value, by_id: &BTreeMap<String, Value>) {
+    let replace = |child: &mut Value| {
+        let known = child["id"].as_str().and_then(|id| by_id.get(id));
+        if let Some(known) = known.filter(|known| known["object"] == child["object"]) {
+            *child = known.clone();
+        }
+        replace_nested(child, by_id);
+    };
+    match value {
+        Value::Object(map) => map.values_mut().for_each(replace),
+        Value::Array(items) => items.iter_mut().for_each(replace),
+        _ => {}
+    }
+}
+
 /// A field that a list can be filtered by, as text. `payment[payment_intent]` is a nested one.
 fn field(value: &Value, key: &str) -> Option<String> {
     let mut found = value;
@@ -375,7 +430,7 @@ mod tests {
                 end_sec: 1_764_590_000,
                 stripe: webhook_testkit_core::simulate::StripeOptions {
                     api_version: api_version.parse().expect("version"),
-                    pinned_ids: Vec::new(),
+                    ..Default::default()
                 },
                 ..ScenarioOptions::default()
             };
@@ -517,6 +572,54 @@ mod tests {
         assert_eq!(api.ok("GET /v1/subscriptions")["data"], json!([]));
         let all = api.ok("GET /v1/subscriptions?status=all");
         assert_eq!(all["data"][0]["status"], "canceled");
+    }
+
+    /// `--set` changes events only, so the API has to follow them.
+    #[test]
+    fn an_object_inside_an_event_is_the_same_on_its_own() {
+        for version in [CURRENT, "2025-02-24.acacia"] {
+            let options = ScenarioOptions {
+                stripe: webhook_testkit_core::simulate::StripeOptions {
+                    api_version: version.parse().expect("version"),
+                    ..Default::default()
+                },
+                overrides: [
+                    "customer.subscription.*:data.object.items.data.0.price.metadata.plan=pro",
+                    "customer.subscription.created:data.object.items.data.0.price.unit_amount=1",
+                    "customer.subscription.updated:data.object.items.data.0.price.unit_amount=9900",
+                ]
+                .map(|raw| raw.parse().expect(raw))
+                .to_vec(),
+                ..ScenarioOptions::default()
+            };
+            let scenario = "subscription-lifecycle";
+            let events = build_scenario(Provider::Stripe, scenario, &options).expect("events");
+            let bodies: Vec<&[u8]> = events.iter().map(|event| event.body.as_slice()).collect();
+            let mut store = Store::default();
+            store.add_chain(
+                api_objects(Provider::Stripe, scenario, &options).expect("objects"),
+                &bodies,
+            );
+            let id = |kind: &str| {
+                let found = store
+                    .objects
+                    .iter()
+                    .find(|(_, o)| o.value["object"] == kind);
+                found.expect(kind).0.clone()
+            };
+            let get = |kind: &str| store.objects[&id(kind)].value.clone();
+            let price = get("price");
+            assert_eq!(price["metadata"], json!({ "plan": "pro" }), "{version}");
+            assert_eq!(price["unit_amount"], 9_900, "as the last event left it");
+            assert_eq!(get("subscription_item")["price"], price);
+            assert_eq!(get("subscription")["items"]["data"][0]["price"], price);
+            let session = &store.objects[&id("checkout.session")];
+            assert_eq!(session.expandable["line_items"]["data"][0]["price"], price);
+            // What was sent stays as it was sent.
+            let sent: Value = serde_json::from_slice(&events[2].body).expect("json");
+            let event = &store.objects[sent["id"].as_str().expect("id")].value;
+            assert_eq!(*event, sent);
+        }
     }
 
     #[test]

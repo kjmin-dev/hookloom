@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
 use webhook_testkit_core::simulate::{
     ApiObject, Fixture, OrderOptions, Override, ScenarioOptions, SimulateError, SimulatedEvent,
-    StripeOptions, api_objects, build_scenario, check_overrides, has_api, scenarios_for,
+    StripeOptions, api_objects, build_scenario, check_overrides, has_api,
 };
 use webhook_testkit_core::{
     CapturedDelivery, ChaosMode, Provider, SignedTimestamp, TestkitError, build_chaos_schedule,
@@ -68,7 +68,7 @@ pub struct GateConfig {
     pub command: String,
     pub url: Uri,
     pub provider: Provider,
-    /// Empty means every scenario of the provider, unless there are fixtures.
+    /// Simulated chains to fire.
     pub scenarios: Vec<String>,
     /// Recorded chains, fired after the scenarios.
     pub fixtures: Vec<Fixture>,
@@ -284,7 +284,6 @@ struct Chain {
 struct Gate<'a> {
     config: &'a GateConfig,
     client: &'a HttpClient,
-    scenarios: Vec<String>,
     /// Differs between runs, so a database that survives them has never seen these events.
     run_id: u64,
     /// One date for all chains, so that they differ in nothing but their IDs.
@@ -331,7 +330,7 @@ impl Gate<'_> {
             },
             overrides: self.config.overrides.clone(),
         };
-        let scenarios = self.scenarios.iter().map(|scenario| {
+        let scenarios = self.config.scenarios.iter().map(|scenario| {
             let events = build_scenario(self.config.provider, scenario, &options)?;
             let objects = api_objects(self.config.provider, scenario, &options)?;
             self.chain(scenario, &events, objects)
@@ -1335,13 +1334,6 @@ pub async fn run_gate(client: &HttpClient, config: &GateConfig) -> Result<GateRe
     {
         return Err(GateError::PinnedChainObject(pinned.kind.as_str()));
     }
-    let scenarios = if config.scenarios.is_empty() && config.fixtures.is_empty() {
-        scenarios_for(config.provider)
-            .map(|s| s.name.to_owned())
-            .collect()
-    } else {
-        config.scenarios.clone()
-    };
     let mut env = vec![(
         SHARED_SECRET_ENV.to_owned(),
         config.secret.value().to_owned(),
@@ -1362,7 +1354,6 @@ pub async fn run_gate(client: &HttpClient, config: &GateConfig) -> Result<GateRe
     let mut gate = Gate {
         config,
         client,
-        scenarios,
         run_id: unix_now_ms() as u64,
         end_sec: unix_now_ms() / 1_000,
         env: &env,
@@ -1501,6 +1492,8 @@ fn unix_now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use webhook_testkit_core::simulate::scenarios_for;
+
     use super::*;
 
     fn config(provider: Provider) -> GateConfig {
@@ -1508,7 +1501,7 @@ mod tests {
             command: "true".to_owned(),
             url: "http://localhost:1/hooks".parse().expect("uri"),
             provider,
-            scenarios: Vec::new(),
+            scenarios: scenarios_for(provider).map(|s| s.name.to_owned()).collect(),
             fixtures: Vec::new(),
             stripe: StripeOptions::default(),
             amount: None,
@@ -1536,7 +1529,6 @@ mod tests {
         test(&Gate {
             config: &config,
             client: &client,
-            scenarios: scenarios_for(provider).map(|s| s.name.to_owned()).collect(),
             run_id,
             end_sec: 1_764_590_000,
             env: &[],

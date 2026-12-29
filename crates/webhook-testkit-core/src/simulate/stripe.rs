@@ -8,6 +8,10 @@ use std::str::FromStr;
 
 use serde_json::{Map, Value, json};
 
+mod price;
+
+pub use price::{Billing, Interval, PriceType, StripePrice, StripeProduct};
+
 use super::{ApiObject, Ids, SimulateError, Spec, headers, spec};
 
 /// The API version events are rendered in unless `--api-version` names another one. Current SDKs
@@ -23,83 +27,81 @@ const DAHLIA: (u16, u8, u8) = (2026, 3, 25);
 const ENDIVE: (u16, u8, u8) = (2026, 9, 30);
 
 const DAY: i64 = 86_400;
-const PERIOD: i64 = 30 * DAY;
-const UNIT_AMOUNT: i64 = 4_900;
+/// How long before its first use a price was created.
+const PRICE_AGE: i64 = 30 * DAY;
 
-/// Everything the Stripe API knows about a chain once all its events have happened, including the
-/// objects that no event carries. `None` for an unknown scenario.
-pub(super) fn api_objects(
+/// The type of price that a scenario is about. `None` for a scenario without one.
+fn price_type(scenario: &str) -> Option<PriceType> {
+    match scenario {
+        "subscription-lifecycle" | "payment-failure" => Some(PriceType::Recurring),
+        _ => None,
+    }
+}
+
+/// Fails when a price is not used by any of the scenarios, because it is of the other type or
+/// because an earlier one of its type is used.
+pub fn check_prices(prices: &[StripePrice], scenarios: &[&str]) -> Result<(), SimulateError> {
+    let known = |name: &&str| {
+        super::scenarios_for(crate::Provider::Stripe).any(|scenario| scenario.name == *name)
+    };
+    if !scenarios.iter().all(known) {
+        // `build_scenario` has the better message.
+        return Ok(());
+    }
+    for (i, price) in prices.iter().enumerate() {
+        let kind = price.price_type();
+        let reason = if prices[..i].iter().any(|other| other.price_type() == kind) {
+            "a run uses one price of each type"
+        } else if scenarios.iter().any(|name| price_type(name) == Some(kind)) {
+            continue;
+        } else {
+            "none of the scenarios in this run is about such a price"
+        };
+        return Err(SimulateError::UnusedPrice {
+            price: price.id.clone().unwrap_or_default(),
+            kind: kind.as_str(),
+            reason,
+        });
+    }
+    Ok(())
+}
+
+/// The events of a chain and the objects behind it.
+type Parts = (Vec<Spec>, Vec<ApiObject>);
+
+/// The events of a chain, and what the Stripe API returns about it once they have all happened,
+/// including the objects that no event carries. `None` for an unknown scenario.
+pub(super) fn chain(
     ids: &mut Ids,
     scenario: &str,
     options: &StripeOptions,
     end_sec: i64,
-) -> Option<Vec<ApiObject>> {
-    let (chain, paid) = match scenario {
-        "subscription-lifecycle" => (lifecycle_chain(ids, options, end_sec), true),
-        "payment-failure" => (failure_chain(ids, options, end_sec), false),
-        _ => return None,
+) -> Result<Option<Parts>, SimulateError> {
+    let price = price_type(scenario)
+        .map(|kind| options.price(scenario, kind))
+        .transpose()?;
+    let (events, mut objects) = match (scenario, price) {
+        ("subscription-lifecycle", Some(price)) => {
+            subscription_lifecycle(ids, options, price, end_sec)
+        }
+        ("payment-failure", Some(price)) => payment_failure(ids, options, price, end_sec),
+        _ => return Ok(None),
     };
-    let invoice = if paid {
-        chain.invoice(&chain.paid_invoice())
-    } else {
-        chain.invoice(&chain.failed_invoice(2, None))
-    };
-    let subscription = if paid {
-        chain.subscription("active")
-    } else {
-        chain.canceled_subscription(end_sec)
-    };
-    let none = || json!({});
-    let payment = chain.invoice_payment(paid);
-    let payments = list(
-        &format!("/v1/invoice_payments?invoice={}", chain.invoice),
-        &payment,
-    );
-    let mut objects = vec![
-        ApiObject::new(chain.customer(), none()),
-        ApiObject::new(chain.product(), none()),
-        ApiObject::new(chain.price(), none()),
-        ApiObject::new(chain.payment_method(), none()),
-        ApiObject::new(chain.charge(paid), none()),
-        ApiObject::new(chain.payment_intent(paid), none()),
-        ApiObject::new(payment, none()),
-        ApiObject::new(invoice, json!({ "payments": payments })),
-        ApiObject::new(subscription["items"]["data"][0].clone(), none()),
-        ApiObject::new(subscription, none()),
-    ];
-    if paid {
-        let items = list(
-            &format!("/v1/checkout/sessions/{}/line_items", chain.checkout),
-            &chain.checkout_line_item(),
-        );
-        objects.push(ApiObject::new(
-            chain.checkout_session(),
-            json!({ "line_items": items }),
-        ));
-    }
     for object in &mut objects {
         object.value = in_stripe_order(object.value.take());
     }
-    Some(objects)
-}
-
-fn lifecycle_chain<'a>(ids: &mut Ids, options: &'a StripeOptions, end_sec: i64) -> Chain<'a> {
-    let start = end_sec - 6;
-    Chain::new(ids, options, start, start)
-}
-
-fn failure_chain<'a>(ids: &mut Ids, options: &'a StripeOptions, end_sec: i64) -> Chain<'a> {
-    let start = end_sec - 4;
-    Chain::new(ids, options, start, start - PERIOD)
+    Ok(Some((events, objects)))
 }
 
 /// customer → checkout → subscription → invoice created / finalized / paid → subscription active.
-pub(super) fn subscription_lifecycle(
+fn subscription_lifecycle(
     ids: &mut Ids,
     options: &StripeOptions,
+    price: StripePrice,
     end_sec: i64,
-) -> Vec<Spec> {
-    let chain = lifecycle_chain(ids, options, end_sec);
+) -> Parts {
+    let start = end_sec - 6;
+    let chain = Chain::new(ids, options, price, start, start);
     let draft = InvoiceState {
         status: "draft",
         ..InvoiceState::default()
@@ -109,7 +111,7 @@ pub(super) fn subscription_lifecycle(
         finalized_at: chain.paid_invoice().finalized_at,
         ..InvoiceState::default()
     };
-    vec![
+    let events = vec![
         chain.event("customer.created", &chain.customer()),
         chain.event("checkout.session.completed", &chain.checkout_session()),
         chain.event(
@@ -124,18 +126,39 @@ pub(super) fn subscription_lifecycle(
             &chain.subscription("active"),
             json!({ "status": "incomplete" }),
         ),
-    ]
+    ];
+    let mut objects = chain.api_objects(
+        true,
+        chain.subscription("active"),
+        chain.invoice(&chain.paid_invoice()),
+    );
+    let items = list(
+        &format!("/v1/checkout/sessions/{}/line_items", chain.checkout),
+        &chain.checkout_line_item(),
+    );
+    objects.push(ApiObject::new(
+        chain.checkout_session(),
+        json!({ "line_items": items }),
+    ));
+    (events, objects)
 }
 
 /// A renewal invoice fails twice; the subscription goes past due, then is canceled.
-pub(super) fn payment_failure(ids: &mut Ids, options: &StripeOptions, end_sec: i64) -> Vec<Spec> {
-    let chain = failure_chain(ids, options, end_sec);
+fn payment_failure(
+    ids: &mut Ids,
+    options: &StripeOptions,
+    price: StripePrice,
+    end_sec: i64,
+) -> Parts {
+    let start = end_sec - 4;
+    let subscribed_at = start - price.period();
+    let chain = Chain::new(ids, options, price, start, subscribed_at);
     let draft = InvoiceState {
         status: "draft",
         ..InvoiceState::default()
     };
     let retry_at = Some(chain.start + 3 * DAY);
-    vec![
+    let events = vec![
         chain.event("invoice.created", &chain.invoice(&draft)),
         chain.event(
             "invoice.payment_failed",
@@ -154,7 +177,13 @@ pub(super) fn payment_failure(ids: &mut Ids, options: &StripeOptions, end_sec: i
             "customer.subscription.deleted",
             &chain.canceled_subscription(end_sec),
         ),
-    ]
+    ];
+    let objects = chain.api_objects(
+        false,
+        chain.canceled_subscription(end_sec),
+        chain.invoice(&chain.failed_invoice(2, None)),
+    );
+    (events, objects)
 }
 
 /// The request Stripe sends for `event`: pretty-printed JSON, whose exact bytes are signed.
@@ -316,6 +345,25 @@ impl FromStr for PinnedId {
 pub struct StripeOptions {
     pub api_version: ApiVersion,
     pub pinned_ids: Vec<PinnedId>,
+    /// What the chains are paid for. A scenario takes the first price of the type it needs, and
+    /// fails when there are prices but none of that type. Without any, it makes one up.
+    pub prices: Vec<StripePrice>,
+}
+
+impl StripeOptions {
+    fn price(&self, scenario: &str, kind: PriceType) -> Result<StripePrice, SimulateError> {
+        if self.prices.is_empty() {
+            return Ok(StripePrice::example(kind));
+        }
+        self.prices
+            .iter()
+            .find(|price| price.price_type() == kind)
+            .cloned()
+            .ok_or_else(|| SimulateError::MissingPrice {
+                scenario: scenario.to_owned(),
+                kind: kind.as_str(),
+            })
+    }
 }
 
 /// The objects one chain is about, and the moment it starts.
@@ -324,6 +372,7 @@ struct Chain<'a> {
     start: i64,
     /// When the subscription began; before the chain for a renewal.
     subscribed_at: i64,
+    terms: StripePrice,
     customer: String,
     email: String,
     price: String,
@@ -342,10 +391,22 @@ struct Chain<'a> {
 }
 
 impl<'a> Chain<'a> {
-    fn new(ids: &mut Ids, options: &'a StripeOptions, start: i64, subscribed_at: i64) -> Self {
+    fn new(
+        ids: &mut Ids,
+        options: &'a StripeOptions,
+        terms: StripePrice,
+        start: i64,
+        subscribed_at: i64,
+    ) -> Self {
         // Always drawn, so that pinning one ID leaves the others as they were.
         let mut id = |kind: Option<ObjectKind>, prefix: &str, len: usize| {
             let generated = ids.prefixed(prefix, len);
+            let own = match kind {
+                Some(ObjectKind::Price) => terms.id.clone(),
+                Some(ObjectKind::Product) => terms.product.id.clone(),
+                _ => None,
+            };
+            let generated = own.unwrap_or(generated);
             options
                 .pinned_ids
                 .iter()
@@ -375,7 +436,29 @@ impl<'a> Chain<'a> {
                 "{}-0001",
                 ids.pick(b"ABCDEFGHJKLMNPQRSTUVWXYZ0123456789", 8)
             ),
+            terms,
         }
+    }
+
+    /// What every subscription chain has, whether its invoice was paid or not.
+    fn api_objects(&self, paid: bool, subscription: Value, invoice: Value) -> Vec<ApiObject> {
+        let payment = self.invoice_payment(paid);
+        let payments = list(
+            &format!("/v1/invoice_payments?invoice={}", self.invoice),
+            &payment,
+        );
+        vec![
+            ApiObject::plain(self.customer()),
+            ApiObject::plain(self.product()),
+            ApiObject::plain(self.price()),
+            ApiObject::plain(self.payment_method()),
+            ApiObject::plain(self.charge(paid)),
+            ApiObject::plain(self.payment_intent(paid)),
+            ApiObject::plain(payment),
+            ApiObject::new(invoice, json!({ "payments": payments })),
+            ApiObject::plain(subscription["items"]["data"][0].clone()),
+            ApiObject::plain(subscription),
+        ]
     }
 
     fn event(&self, kind: &'static str, object: &Value) -> Spec {
@@ -438,56 +521,62 @@ impl<'a> Chain<'a> {
     }
 
     fn price(&self) -> Value {
-        let mut recurring = json!({
-            "interval": "month",
-            "interval_count": 1,
-            "meter": null,
-            "trial_period_days": null,
-            "usage_type": "licensed",
+        let terms = &self.terms;
+        let recurring = terms.billing.map(|billing| {
+            let mut recurring = json!({
+                "interval": billing.interval.as_str(),
+                "interval_count": billing.count,
+                "meter": null,
+                "trial_period_days": null,
+                "usage_type": "licensed",
+            });
+            if !self.version.is_basil() {
+                recurring["aggregate_usage"] = Value::Null;
+            }
+            recurring
         });
-        if !self.version.is_basil() {
-            recurring["aggregate_usage"] = Value::Null;
-        }
         json!({
             "id": self.price,
             "object": "price",
-            "active": true,
+            "active": terms.active,
             "billing_scheme": "per_unit",
-            "created": self.subscribed_at - PERIOD,
-            "currency": "usd",
+            "created": self.subscribed_at - PRICE_AGE,
+            "currency": terms.currency,
             "custom_unit_amount": null,
             "livemode": false,
-            "lookup_key": null,
-            "metadata": {},
-            "nickname": null,
+            "lookup_key": terms.lookup_key,
+            "metadata": terms.metadata,
+            "nickname": terms.nickname,
             "product": self.product,
             "recurring": recurring,
-            "tax_behavior": "unspecified",
+            "tax_behavior": terms.tax_behavior,
             "tiers_mode": null,
             "transform_quantity": null,
-            "type": "recurring",
-            "unit_amount": UNIT_AMOUNT,
-            "unit_amount_decimal": UNIT_AMOUNT.to_string(),
+            "type": terms.price_type().as_str(),
+            "unit_amount": terms.unit_amount,
+            "unit_amount_decimal": terms.unit_amount.to_string(),
         })
     }
 
     /// The legacy view of the price that subscription items still carry.
     fn plan(&self) -> Value {
+        let terms = &self.terms;
+        let billing = terms.billing;
         let mut plan = json!({
             "id": self.price,
             "object": "plan",
-            "active": true,
-            "amount": UNIT_AMOUNT,
-            "amount_decimal": UNIT_AMOUNT.to_string(),
+            "active": terms.active,
+            "amount": terms.unit_amount,
+            "amount_decimal": terms.unit_amount.to_string(),
             "billing_scheme": "per_unit",
-            "created": self.subscribed_at - PERIOD,
-            "currency": "usd",
-            "interval": "month",
-            "interval_count": 1,
+            "created": self.subscribed_at - PRICE_AGE,
+            "currency": terms.currency,
+            "interval": billing.map(|billing| billing.interval.as_str()),
+            "interval_count": billing.map(|billing| billing.count),
             "livemode": false,
-            "metadata": {},
+            "metadata": terms.metadata,
             "meter": null,
-            "nickname": null,
+            "nickname": terms.nickname,
             "product": self.product,
             "tiers_mode": null,
             "transform_usage": null,
@@ -503,11 +592,11 @@ impl<'a> Chain<'a> {
     /// The billing period the chain's invoice is for.
     fn period(&self) -> (i64, i64) {
         let start = if self.subscribed_at < self.start {
-            self.subscribed_at + PERIOD
+            self.subscribed_at + self.terms.period()
         } else {
             self.subscribed_at
         };
-        (start, start + PERIOD)
+        (start, start + self.terms.period())
     }
 
     fn subscription(&self, status: &str) -> Value {
@@ -545,7 +634,7 @@ impl<'a> Chain<'a> {
             "cancellation_details": { "comment": null, "feedback": null, "reason": null },
             "collection_method": "charge_automatically",
             "created": self.subscribed_at,
-            "currency": "usd",
+            "currency": self.terms.currency,
             "customer": self.customer,
             "days_until_due": null,
             "default_payment_method": null,
@@ -619,9 +708,9 @@ impl<'a> Chain<'a> {
         let mut line = json!({
             "id": self.line_item,
             "object": "line_item",
-            "amount": UNIT_AMOUNT,
-            "currency": "usd",
-            "description": "1 × Pro (at $49.00 / month)",
+            "amount": self.terms.unit_amount,
+            "currency": self.terms.currency,
+            "description": self.terms.line_description(),
             "discount_amounts": [],
             "discountable": true,
             "discounts": [],
@@ -647,11 +736,11 @@ impl<'a> Chain<'a> {
             line["pricing"] = json!({
                 "price_details": { "price": self.price, "product": self.product },
                 "type": "price_details",
-                "unit_amount_decimal": UNIT_AMOUNT.to_string(),
+                "unit_amount_decimal": self.terms.unit_amount.to_string(),
             });
             line["taxes"] = json!([]);
         } else {
-            line["amount_excluding_tax"] = json!(UNIT_AMOUNT);
+            line["amount_excluding_tax"] = json!(self.terms.unit_amount);
             line["plan"] = self.plan();
             line["price"] = self.price();
             line["proration"] = json!(false);
@@ -660,11 +749,11 @@ impl<'a> Chain<'a> {
             line["tax_amounts"] = json!([]);
             line["tax_rates"] = json!([]);
             line["type"] = json!("subscription");
-            line["unit_amount_excluding_tax"] = json!(UNIT_AMOUNT.to_string());
+            line["unit_amount_excluding_tax"] = json!(self.terms.unit_amount.to_string());
         }
         for (since, fields) in [
             (ACACIA, json!({ "pretax_credit_amounts": [] })),
-            ((2026, 2, 25), json!({ "subtotal": UNIT_AMOUNT })),
+            ((2026, 2, 25), json!({ "subtotal": self.terms.unit_amount })),
             (DAHLIA, json!({ "quantity_decimal": "1" })),
         ] {
             self.add_since(since, &mut line, fields);
@@ -683,7 +772,7 @@ impl<'a> Chain<'a> {
         let paid = paid_at.is_some();
         // A renewal invoice bills in advance: its own period is the one that just ended.
         let (period_start, period_end) = if self.is_renewal() {
-            (self.subscribed_at, self.subscribed_at + PERIOD)
+            (self.subscribed_at, self.subscribed_at + self.terms.period())
         } else {
             (self.subscribed_at, self.subscribed_at)
         };
@@ -699,9 +788,9 @@ impl<'a> Chain<'a> {
             "account_country": "US",
             "account_name": "Webhook Testkit Test",
             "account_tax_ids": null,
-            "amount_due": UNIT_AMOUNT,
-            "amount_paid": if paid { UNIT_AMOUNT } else { 0 },
-            "amount_remaining": if paid { 0 } else { UNIT_AMOUNT },
+            "amount_due": self.terms.unit_amount,
+            "amount_paid": if paid { self.terms.unit_amount } else { 0 },
+            "amount_remaining": if paid { 0 } else { self.terms.unit_amount },
             "amount_shipping": 0,
             "application": null,
             "attempt_count": attempt_count,
@@ -713,7 +802,7 @@ impl<'a> Chain<'a> {
                 if self.is_renewal() { "subscription_cycle" } else { "subscription_create" },
             "collection_method": "charge_automatically",
             "created": self.start,
-            "currency": "usd",
+            "currency": self.terms.currency,
             "custom_fields": null,
             "customer": self.customer,
             "customer_address": null,
@@ -770,12 +859,12 @@ impl<'a> Chain<'a> {
                 "paid_at": paid_at,
                 "voided_at": null,
             },
-            "subtotal": UNIT_AMOUNT,
-            "subtotal_excluding_tax": UNIT_AMOUNT,
+            "subtotal": self.terms.unit_amount,
+            "subtotal_excluding_tax": self.terms.unit_amount,
             "test_clock": null,
-            "total": UNIT_AMOUNT,
+            "total": self.terms.unit_amount,
             "total_discount_amounts": [],
-            "total_excluding_tax": UNIT_AMOUNT,
+            "total_excluding_tax": self.terms.unit_amount,
             "webhooks_delivered_at": finalized_at.map(|_| self.start),
         });
         merge(&mut invoice, rest);
@@ -828,8 +917,8 @@ impl<'a> Chain<'a> {
             "object": "checkout.session",
             "after_expiration": null,
             "allow_promotion_codes": null,
-            "amount_subtotal": UNIT_AMOUNT,
-            "amount_total": UNIT_AMOUNT,
+            "amount_subtotal": self.terms.unit_amount,
+            "amount_total": self.terms.unit_amount,
             "automatic_tax": { "enabled": false, "liability": null, "status": null },
             "billing_address_collection": null,
             "cancel_url": "https://example.com/cancel",
@@ -838,7 +927,7 @@ impl<'a> Chain<'a> {
             "consent": null,
             "consent_collection": null,
             "created": self.start - 60,
-            "currency": "usd",
+            "currency": self.terms.currency,
             "custom_fields": [],
             "custom_text": {
                 "after_submit": null,
@@ -965,19 +1054,20 @@ impl<'a> Chain<'a> {
     }
 
     fn product(&self) -> Value {
-        let created = self.subscribed_at - PERIOD;
-        let mut product = json!({
+        let product = &self.terms.product;
+        let created = self.subscribed_at - PRICE_AGE;
+        let mut object = json!({
             "id": self.product,
             "object": "product",
             "active": true,
             "created": created,
             "default_price": self.price,
-            "description": null,
+            "description": product.description,
             "images": [],
             "livemode": false,
             "marketing_features": [],
-            "metadata": {},
-            "name": "Pro",
+            "metadata": product.metadata,
+            "name": product.name,
             "package_dimensions": null,
             "shippable": null,
             "statement_descriptor": null,
@@ -987,8 +1077,8 @@ impl<'a> Chain<'a> {
             "updated": created,
             "url": null,
         });
-        self.add_since(ENDIVE, &mut product, json!({ "tax_details": null }));
-        product
+        self.add_since(ENDIVE, &mut object, json!({ "tax_details": null }));
+        object
     }
 
     fn billing_details(&self) -> Value {
@@ -1052,9 +1142,9 @@ impl<'a> Chain<'a> {
         let mut intent = json!({
             "id": self.payment_intent,
             "object": "payment_intent",
-            "amount": UNIT_AMOUNT,
+            "amount": self.terms.unit_amount,
             "amount_capturable": 0,
-            "amount_received": if paid { UNIT_AMOUNT } else { 0 },
+            "amount_received": if paid { self.terms.unit_amount } else { 0 },
             "application": null,
             "application_fee_amount": null,
             "automatic_payment_methods": null,
@@ -1064,7 +1154,7 @@ impl<'a> Chain<'a> {
             "client_secret": format!("{}_secret_test", self.payment_intent),
             "confirmation_method": "automatic",
             "created": self.start,
-            "currency": "usd",
+            "currency": self.terms.currency,
             "customer": self.customer,
             "description":
                 if self.is_renewal() { "Subscription update" } else { "Subscription creation" },
@@ -1151,8 +1241,8 @@ impl<'a> Chain<'a> {
         let mut charge = json!({
             "id": self.charge,
             "object": "charge",
-            "amount": UNIT_AMOUNT,
-            "amount_captured": if paid { UNIT_AMOUNT } else { 0 },
+            "amount": self.terms.unit_amount,
+            "amount_captured": if paid { self.terms.unit_amount } else { 0 },
             "amount_refunded": 0,
             "application": null,
             "application_fee": null,
@@ -1162,7 +1252,7 @@ impl<'a> Chain<'a> {
             "calculated_statement_descriptor": "WEBHOOK TESTKIT TEST",
             "captured": paid,
             "created": self.start,
-            "currency": "usd",
+            "currency": self.terms.currency,
             "customer": self.customer,
             "description": null,
             "disputed": false,
@@ -1203,10 +1293,10 @@ impl<'a> Chain<'a> {
         json!({
             "id": self.invoice_payment,
             "object": "invoice_payment",
-            "amount_paid": paid.then_some(UNIT_AMOUNT),
-            "amount_requested": UNIT_AMOUNT,
+            "amount_paid": paid.then_some(self.terms.unit_amount),
+            "amount_requested": self.terms.unit_amount,
             "created": self.start,
-            "currency": "usd",
+            "currency": self.terms.currency,
             "invoice": self.invoice,
             "is_default": true,
             "livemode": false,
@@ -1223,11 +1313,11 @@ impl<'a> Chain<'a> {
             "id": self.checkout_item,
             "object": "item",
             "amount_discount": 0,
-            "amount_subtotal": UNIT_AMOUNT,
+            "amount_subtotal": self.terms.unit_amount,
             "amount_tax": 0,
-            "amount_total": UNIT_AMOUNT,
-            "currency": "usd",
-            "description": "Pro",
+            "amount_total": self.terms.unit_amount,
+            "currency": self.terms.currency,
+            "description": self.terms.product.name,
             "price": self.price(),
             "quantity": 1,
         });
@@ -1326,7 +1416,7 @@ mod tests {
     fn at(version: &str) -> StripeOptions {
         StripeOptions {
             api_version: version.parse().expect(version),
-            pinned_ids: Vec::new(),
+            ..StripeOptions::default()
         }
     }
 
@@ -1414,6 +1504,137 @@ mod tests {
         let canceled = &failed[4]["data"]["object"];
         assert_eq!(canceled["cancellation_details"]["reason"], "payment_failed");
         assert_eq!(canceled["ended_at"], failed[4]["created"]);
+    }
+
+    /// Every value in `value` under one of the `keys`, at any depth.
+    fn under(value: &Value, keys: &[&str], found: &mut Vec<Value>) {
+        match value {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    if keys.contains(&key.as_str()) {
+                        found.push(value.clone());
+                    }
+                    under(value, keys, found);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| under(item, keys, found)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn a_price_decides_every_amount_and_currency_in_events_and_api_objects() {
+        let mut price = StripePrice::recurring("krw", 118_800, Interval::Year)
+            .with_id("price_mine")
+            .with_product("prod_mine", "Pro 연간")
+            .with_metadata("plan", "pro");
+        price
+            .product
+            .metadata
+            .insert("seats".to_owned(), json!("5"));
+        for version in ["2024-06-20", DEFAULT_API_VERSION] {
+            for scenario in ["subscription-lifecycle", "payment-failure"] {
+                let mut options = at(version);
+                options.prices = vec![price.clone()];
+                let scenario_options = super::super::ScenarioOptions {
+                    end_sec: 1_764_590_000,
+                    stripe: options.clone(),
+                    ..Default::default()
+                };
+                let mut all = events(&options, scenario);
+                let objects =
+                    super::super::api_objects(crate::Provider::Stripe, scenario, &scenario_options)
+                        .expect("objects");
+                for object in objects {
+                    all.push(object.value);
+                    all.extend(object.expandable.into_values());
+                }
+                let all = Value::Array(all);
+                let values = |keys: &[&str]| {
+                    let mut found = Vec::new();
+                    under(&all, keys, &mut found);
+                    found.retain(|value| !value.is_null());
+                    assert!(!found.is_empty(), "{keys:?}");
+                    found
+                };
+                assert!(values(&["currency"]).iter().all(|value| value == "krw"));
+                let amounts = [
+                    "amount",
+                    "amount_due",
+                    "amount_paid",
+                    "amount_remaining",
+                    "amount_requested",
+                    "amount_subtotal",
+                    "amount_total",
+                    "subtotal",
+                    "total",
+                    "unit_amount",
+                ];
+                for amount in values(&amounts) {
+                    assert!(amount == 118_800 || amount == 0, "{scenario}: {amount}");
+                }
+                for decimal in values(&["unit_amount_decimal", "amount_decimal"]) {
+                    assert_eq!(decimal, "118800");
+                }
+                let text = all.to_string();
+                assert!(!text.contains("4900") && !text.contains("49.00"), "{text}");
+                assert!(text.contains("1 × Pro 연간 (at ₩118,800 / year)"));
+                for metadata in [r#"{"plan":"pro"}"#, r#"{"seats":"5"}"#] {
+                    assert!(text.contains(metadata), "{metadata}");
+                }
+                assert!(text.contains(r#""price_mine""#) && text.contains(r#""prod_mine""#));
+            }
+        }
+
+        let options = StripeOptions {
+            prices: vec![price],
+            ..StripeOptions::default()
+        };
+        let paid = &events(&options, "subscription-lifecycle")[5]["data"]["object"];
+        let period = &paid["lines"]["data"][0]["period"];
+        assert_eq!(
+            period["end"].as_i64().zip(period["start"].as_i64()),
+            paid["created"].as_i64().map(|at| (at + 365 * DAY, at))
+        );
+        let renewal = &events(&options, "payment-failure")[0]["data"]["object"];
+        assert_eq!(renewal["period_end"], renewal["created"]);
+    }
+
+    #[test]
+    fn a_price_that_does_not_fit_is_an_error_and_never_ignored() {
+        let monthly = StripePrice::recurring("usd", 900, Interval::Month).with_id("price_month");
+        let yearly = StripePrice::recurring("usd", 9_000, Interval::Year).with_id("price_year");
+        let pack = StripePrice::one_time("usd", 500).with_id("price_pack");
+        let subscription = ["subscription-lifecycle"];
+        assert_eq!(check_prices(&[], &subscription), Ok(()));
+        assert_eq!(
+            check_prices(std::slice::from_ref(&monthly), &subscription),
+            Ok(())
+        );
+        for (prices, unused) in [
+            (vec![monthly, yearly], "price_year"),
+            (vec![pack.clone()], "price_pack"),
+        ] {
+            let err = check_prices(&prices, &subscription)
+                .expect_err(unused)
+                .to_string();
+            assert!(err.contains(unused), "{err}");
+        }
+
+        let options = super::super::ScenarioOptions {
+            stripe: StripeOptions {
+                prices: vec![pack],
+                ..StripeOptions::default()
+            },
+            ..Default::default()
+        };
+        let err = super::super::build_scenario(
+            crate::Provider::Stripe,
+            "subscription-lifecycle",
+            &options,
+        )
+        .expect_err("a subscription has no one-time price");
+        assert!(err.to_string().contains("recurring"), "{err}");
     }
 
     #[test]

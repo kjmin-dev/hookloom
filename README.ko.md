@@ -94,11 +94,11 @@ webhook-testkit simulate --list
 webhook-testkit simulate stripe subscription-lifecycle \
   --target http://localhost:3000/webhooks/stripe --secret whsec_dev \
   --api-version 2025-02-24.acacia \
-  --id price=price_1Abc \
+  --price price.json \
   --set checkout.session.completed:data.object.client_reference_id=user_1
 ```
 
-`--api-version`의 기본값은 `2026-12-16.endive`이며, SDK가 고정한 버전을 지정합니다. Go와 .NET SDK는 릴리스 계열이 다른 이벤트를 거부합니다. 핸들러가 Stripe에서 객체를 조회한다면 `--api`를 추가하고 SDK가 `http://127.0.0.1:12111`을 쓰게 합니다.
+`--api-version`의 기본값은 `2026-12-16.endive`이며, SDK가 고정한 버전을 지정합니다. Go와 .NET SDK는 릴리스 계열이 다른 이벤트를 거부합니다. `--price`에는 `stripe prices retrieve price_1Abc`가 출력하는 Price 객체를 파일로 지정합니다. 모든 이벤트와 API 대역이 그 가격의 ID, 금액, 통화, 청구 주기, 메타데이터를 씁니다. 금액만 바꾸려면 `--amount 9900 --currency krw`, ID만 바꾸려면 `--id price=price_1Abc`를 씁니다. 핸들러가 Stripe에서 객체를 조회한다면 `--api`를 추가하고 SDK가 `http://127.0.0.1:12111`을 쓰게 합니다.
 
 토스페이먼츠와 포트원은 금액을 믿기 전에 결제를 조회하라고 안내합니다. `--api`는 이 조회 요청에도 답하며, 내 데이터베이스에 있는 주문의 결제로 만들 수 있습니다.
 
@@ -139,7 +139,7 @@ GitHub Actions 작업에서 설치와 빌드 단계 뒤에 추가합니다.
 
 ```yaml
 api-version: 2025-02-24.acacia
-ids: price=price_1Abc
+prices: test/fixtures/price.json
 set: |
   checkout.session.completed:data.object.client_reference_id=user_1
   customer.subscription.*:data.object.metadata.userId=user_1

@@ -20,7 +20,10 @@ use serde_json::{Map, Value, json};
 
 pub use fixture::{Fixture, event_name, export};
 pub use overrides::{Override, check_overrides};
-pub use stripe::{ApiVersion, ObjectKind, PinnedId, StripeOptions};
+pub use stripe::{
+    ApiVersion, Billing, Interval, ObjectKind, PinnedId, PriceType, StripeOptions, StripePrice,
+    StripeProduct, check_prices,
+};
 
 use crate::time::{iso8601, iso8601_ms};
 use crate::{Provider, TestkitError, prepare_replay, sign_webhook};
@@ -250,6 +253,21 @@ pub enum SimulateError {
     InvalidApiVersion(String),
     #[error("invalid ID `{raw}`; expected NAME=ID, where NAME is one of {known}")]
     InvalidPinnedId { raw: String, known: String },
+    #[error("invalid price {name}: {reason}")]
+    InvalidPrice { name: String, reason: String },
+    #[error(
+        "scenario `{scenario}` needs a {kind} price, and none of the given ones is; add one, or leave the scenario out"
+    )]
+    MissingPrice {
+        scenario: String,
+        kind: &'static str,
+    },
+    #[error("the {kind} price {price} would not be used: {reason}")]
+    UnusedPrice {
+        price: String,
+        kind: &'static str,
+        reason: &'static str,
+    },
     #[error("invalid override `{raw}`: {reason}")]
     InvalidOverride { raw: String, reason: String },
     #[error("override `{raw}` matches no event; this run sends {sent}")]
@@ -322,11 +340,10 @@ pub fn build_scenario(
     } = options;
     let mut ids = Ids::for_scenario(provider, scenario, *seed);
     let specs = match (provider, scenario) {
-        (Provider::Stripe, "subscription-lifecycle") => {
-            stripe::subscription_lifecycle(&mut ids, stripe_options, *end_sec)
-        }
-        (Provider::Stripe, "payment-failure") => {
-            stripe::payment_failure(&mut ids, stripe_options, *end_sec)
+        (Provider::Stripe, _) => {
+            stripe::chain(&mut ids, scenario, stripe_options, *end_sec)?
+                .ok_or_else(|| unknown_scenario(provider, scenario))?
+                .0
         }
         (Provider::Paddle, "subscription-lifecycle") => {
             paddle::subscription_lifecycle(&mut ids, *end_sec)
@@ -414,7 +431,9 @@ pub fn api_objects(
     let mut ids = Ids::for_scenario(provider, scenario, options.seed);
     let end_sec = options.end_sec;
     match provider {
-        Provider::Stripe => stripe::api_objects(&mut ids, scenario, &options.stripe, end_sec),
+        Provider::Stripe => {
+            stripe::chain(&mut ids, scenario, &options.stripe, end_sec)?.map(|(_, objects)| objects)
+        }
         Provider::TossPayments => {
             toss::chain(&mut ids, scenario, &options.order, end_sec).map(|(_, objects)| objects)
         }
