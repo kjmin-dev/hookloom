@@ -1341,7 +1341,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "webhook-testkit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "clap",
@@ -1369,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "webhook-testkit-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "rusqlite",

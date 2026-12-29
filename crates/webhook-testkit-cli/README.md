@@ -42,7 +42,7 @@ webhook-testkit ci-gate --target "npm start" --provider stripe
 The same gate is available as a GitHub Action:
 
 ```yaml
-- uses: kjmin-dev/webhook-testkit@v0.2.0
+- uses: kjmin-dev/webhook-testkit@v0.3.0
   with:
     command: npm start
     provider: stripe

@@ -127,7 +127,7 @@ webhook-testkit chaos run --db webhook-testkit.db \
 GitHub Actions 작업에서 설치와 빌드 단계 뒤에 추가합니다.
 
 ```yaml
-- uses: kjmin-dev/webhook-testkit@v0.2.0
+- uses: kjmin-dev/webhook-testkit@v0.3.0
   with:
     command: npm start
     provider: stripe
