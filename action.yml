@@ -53,6 +53,9 @@ inputs:
   api-env:
     description: Variable your server reads the address of that API from. Defaults to <PROVIDER>_API_BASE, e.g. STRIPE_API_BASE.
     default: ''
+  api-proxy:
+    description: Set to true to run that API also for a server whose code has the provider's address fixed. Your server gets an HTTPS proxy and a certificate in its environment.
+    default: 'false'
   stripe-api:
     description: The older name of api.
     default: 'false'
@@ -139,6 +142,7 @@ runs:
         GATE_CURRENCY: ${{ inputs.currency }}
         GATE_API: ${{ inputs.api == 'true' || inputs.stripe-api == 'true' }}
         GATE_API_ENV: ${{ inputs.api-env || inputs.stripe-api-env }}
+        GATE_API_PROXY: ${{ inputs.api-proxy }}
         GATE_PREPARE: ${{ inputs.prepare }}
         GATE_SKIP: ${{ inputs.skip }}
         GATE_ASSERT: ${{ inputs.assert }}

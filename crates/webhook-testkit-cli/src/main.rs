@@ -1,4 +1,5 @@
 mod api;
+mod api_proxy;
 mod chaos;
 mod ci_gate;
 mod outbound;
@@ -170,6 +171,13 @@ enum Command {
         /// `<PROVIDER>_API_BASE`, e.g. `STRIPE_API_BASE`.
         #[arg(long, alias = "stripe-api-env", value_name = "NAME")]
         api_env: Option<String>,
+        /// Run that API also for a server whose code has the provider's address fixed. Your server
+        /// gets an HTTPS proxy and a certificate for this run in its environment (`HTTPS_PROXY`,
+        /// `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, …). The proxy leads the provider's API host to
+        /// the stand-in and passes everything else on. The report says so if your server's HTTP
+        /// client ignores the proxy or does not trust the certificate.
+        #[arg(long)]
+        api_proxy: bool,
         /// Shell command that creates what the events refer to, such as the orders being paid. It
         /// runs before every check and reads what is about to be sent from its standard input: a
         /// JSON array with `scenario`, `events` (`name` and `body`) and `objects` (what the API
@@ -758,6 +766,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             data,
             api,
             api_env,
+            api_proxy,
             prepare,
             secret,
             mut secret_env,
@@ -794,6 +803,10 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             data.check(provider, !scenarios.is_empty())?;
             let sent: Vec<&str> = scenarios.iter().map(String::as_str).collect();
             let stripe = data.stripe(&sent)?;
+            let api = api.or_else(|| {
+                let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+                api_proxy.then_some(any_port)
+            });
             provider_api::check(api, provider)?;
             if settle.is_some() && state.is_none() && assert.is_none() {
                 return Err("--settle is for --state and --assert; pass one of them".into());
@@ -815,6 +828,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 api: api.map(|listen| ci_gate::ApiConfig {
                     listen,
                     env: api_env.unwrap_or_else(|| provider_api::default_env(provider)),
+                    proxy: api_proxy,
                 }),
                 prepare,
                 secret: ci_gate::SecretSource::resolve(secret, &secret_env, |name| {

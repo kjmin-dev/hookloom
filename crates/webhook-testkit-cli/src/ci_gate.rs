@@ -21,6 +21,7 @@ use webhook_testkit_core::{
     CapturedDelivery, ChaosMode, Provider, SignedTimestamp, TestkitError, build_chaos_schedule,
 };
 
+use crate::api_proxy::{self, ApiProxy, ProxyError};
 use crate::chaos::{
     ChaosError, ChaosReport, ChaosRunConfig, FindingKind, preview, replay_request, run_chaos,
 };
@@ -106,6 +107,8 @@ pub struct GateConfig {
 pub struct ApiConfig {
     pub listen: SocketAddr,
     pub env: String,
+    /// Whether requests to the provider's real address go to the stand-in as well.
+    pub proxy: bool,
 }
 
 /// How to know that work the handler left to the background is done.
@@ -195,6 +198,8 @@ pub enum GateError {
     },
     #[error("cannot run the API stand-in at {0}: {1}")]
     Api(SocketAddr, std::io::Error),
+    #[error(transparent)]
+    ApiProxy(#[from] ProxyError),
     #[error("the --prepare command failed: {0}")]
     Prepare(String),
     #[error("the --state command failed: {0}")]
@@ -300,6 +305,7 @@ struct Gate<'a> {
     /// What the server sees, for the user's commands.
     env: &'a [(String, String)],
     api: Option<ProviderApi>,
+    api_proxy: Option<ApiProxy>,
     /// From the baseline, one per chain.
     references: Vec<Reference>,
 }
@@ -946,9 +952,12 @@ impl Gate<'_> {
                 .api
                 .as_ref()
                 .map_or_else(|| default_env(api.provider), |api| api.env.clone());
-            notes.push(format!(
-                "the server never called it; use ${env} as the base of its {name} API calls"
-            ));
+            notes.push(match &self.api_proxy {
+                Some(proxy) => proxy.explain(&env),
+                None => format!(
+                    "the server never called it; use ${env} as the base of its {name} API calls, or if its address is fixed in the code, try --api-proxy"
+                ),
+            });
         }
         CheckReport::ran(
             check,
@@ -1434,16 +1443,27 @@ pub async fn run_gate(client: &HttpClient, config: &GateConfig) -> Result<GateRe
     for name in &config.secret_env {
         env.push((name.clone(), config.secret.value().to_owned()));
     }
-    let api = match &config.api {
-        Some(ApiConfig { listen, env: name }) => {
-            let api = ProviderApi::start(config.provider, *listen)
-                .await
-                .map_err(|err| GateError::Api(*listen, err))?;
-            env.push((name.clone(), api.base_url()));
-            Some(api)
+    let (mut api, mut api_proxy) = (None, None);
+    if let Some(ApiConfig {
+        listen,
+        env: name,
+        proxy,
+    }) = &config.api
+    {
+        let started = ProviderApi::start(config.provider, *listen)
+            .await
+            .map_err(|err| GateError::Api(*listen, err))?;
+        env.push((name.clone(), started.base_url()));
+        if *proxy {
+            let inherited = std::env::vars_os()
+                .filter_map(|(name, value)| name.into_string().ok().zip(value.into_string().ok()));
+            api_proxy::live_key(config.provider, inherited)?;
+            let proxy = ApiProxy::start(&started, |name| std::env::var(name).ok()).await?;
+            env.extend(proxy.env.iter().cloned());
+            api_proxy = Some(proxy);
         }
-        None => None,
-    };
+        api = Some(started);
+    }
     let mut gate = Gate {
         config,
         client,
@@ -1451,6 +1471,7 @@ pub async fn run_gate(client: &HttpClient, config: &GateConfig) -> Result<GateRe
         end_sec: unix_now_ms() / 1_000,
         env: &env,
         api,
+        api_proxy,
         references: Vec::new(),
     };
     // Reject a bad scenario, event name, override or secret before starting anything.
@@ -1635,6 +1656,7 @@ mod tests {
             end_sec: 1_764_590_000,
             env: &[],
             api: None,
+            api_proxy: None,
             references: Vec::new(),
         })
     }

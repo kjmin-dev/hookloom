@@ -175,6 +175,8 @@ const api = process.env.STRIPE_API_BASE && new URL(process.env.STRIPE_API_BASE);
 const stripe = new Stripe(key, api ? { host: api.hostname, port: api.port, protocol: 'http' } : {});
 ```
 
+API 주소가 코드에 고정돼 있다면 대신 `api-proxy: true`를 씁니다. 게이트가 이번 실행에만 쓰는 HTTPS 프록시와 인증서를 서버에 넘겨, `api.stripe.com`으로 가는 요청을 시뮬레이션한 API로 보냅니다. Linux에서는 대부분의 HTTP 클라이언트가 되지만, 루트 인증서를 내장한 클라이언트(reqwest의 `rustls-tls-webpki-roots` 등)는 안 되며 그 경우 보고서가 이유를 알려 줍니다. [되는 클라이언트 목록](docs/design.md#9-ci-gate)을 참고하세요.
+
 이벤트마다 이 API를 실패시켜, 재시도했을 때 작업이 마무리되는지도 확인합니다.
 
 결제 웹훅은 이미 만들어 둔 주문에 대한 것입니다. `prepare`에 지정한 명령이 검사마다 표준 입력으로 받은 JSON을 보고 주문을 먼저 만듭니다.

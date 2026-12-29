@@ -48,7 +48,7 @@ The same gate is available as a GitHub Action:
     provider: stripe
 ```
 
-The [project README](https://github.com/kjmin-dev/webhook-testkit#readme) covers matching events to your Stripe API version and data, comparing what a handler stored, the stand-ins for the Stripe, Toss Payments and PortOne APIs, and receiving real webhooks through your own Cloudflare relay. Checks, options and exit codes are specified in the [design document](https://github.com/kjmin-dev/webhook-testkit/blob/main/docs/design.md).
+The [project README](https://github.com/kjmin-dev/webhook-testkit#readme) covers matching events to your Stripe API version and data, comparing what a handler stored, the stand-ins for the Stripe, Toss Payments and PortOne APIs (also for a server whose API address is fixed in its code), and receiving real webhooks through your own Cloudflare relay. Checks, options and exit codes are specified in the [design document](https://github.com/kjmin-dev/webhook-testkit/blob/main/docs/design.md).
 
 ## License
 

@@ -23,6 +23,7 @@ use hyper::service::service_fn;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::Value;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use webhook_testkit_core::{Provider, verify_webhook};
 
@@ -171,6 +172,8 @@ async fn handle(fixture: &str, state: &State, req: Request<Incoming>) -> Respons
         };
     }
     if fixture.starts_with("ledger") {
+        // Long enough to crash in between.
+        tokio::time::sleep(SIDE_EFFECT).await;
         return handle_ledger(fixture, state, &event);
     }
     if fixture.starts_with("store") {
@@ -275,6 +278,64 @@ async fn fetch(env: &str, authorization: &str, path: &str) -> Result<Value, Stri
         return Err(format!("{env}: {status}"));
     }
     serde_json::from_slice(&body.to_bytes()).map_err(|err| err.to_string())
+}
+
+/// `GET` from `https://api.stripe.com`, which is all this client knows. Like most, it follows
+/// `HTTPS_PROXY`, and trusts what `SSL_CERT_FILE` names unless it has roots of its own.
+async fn fetch_fixed(path: &str, system_roots: bool) -> Result<Value, String> {
+    const HOST: &str = "api.stripe.com";
+    let text = |err: &dyn std::fmt::Display| err.to_string();
+    let proxy = std::env::var("HTTPS_PROXY").map_err(|_| "no proxy, and no network here")?;
+    let mut stream = tokio::net::TcpStream::connect(proxy.trim_start_matches("http://"))
+        .await
+        .map_err(|err| text(&err))?;
+    let hello = format!("CONNECT {HOST}:443 HTTP/1.1\r\nhost: {HOST}:443\r\n\r\n");
+    stream
+        .write_all(hello.as_bytes())
+        .await
+        .map_err(|err| text(&err))?;
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.map_err(|err| text(&err))?);
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    if system_roots {
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|err| text(&err))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(HOST.try_into().expect("host name"), stream)
+        .await
+        .map_err(|err| text(&err))?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .map_err(|err| text(&err))?;
+    tokio::spawn(connection);
+    let request = Request::get(path)
+        .header("host", HOST)
+        .header("authorization", "Bearer sk_test_x")
+        .body(Full::<Bytes>::default())
+        .expect("request");
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|err| text(&err))?;
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|err| text(&err))?;
+    if status != StatusCode::OK {
+        return Err(format!("{HOST}: {status}"));
+    }
+    serde_json::from_slice(&body.to_bytes()).map_err(|err| text(&err))
 }
 
 /// The handler the documentation of Toss Payments and PortOne describes: finds its own order, looks
@@ -383,7 +444,12 @@ async fn handle_stored(fixture: &str, state: &State, event: &Value) -> Response<
             }
         }
         let path = format!("/v1/subscriptions/{id}");
-        object = match fetch("STRIPE_API_BASE", "Bearer sk_test_x", &path).await {
+        let fetched = match fixture {
+            "store-fetches-fixed" => fetch_fixed(&path, true).await,
+            "store-fetches-own-roots" => fetch_fixed(&path, false).await,
+            _ => fetch("STRIPE_API_BASE", "Bearer sk_test_x", &path).await,
+        };
+        object = match fetched {
             Ok(object) => object,
             Err(reason) => return reply(StatusCode::INTERNAL_SERVER_ERROR, reason),
         };
@@ -538,7 +604,9 @@ fn gate_command(command: &str, provider: Provider, port: u16) -> Command {
         ))
         .args(["--target", command])
         .env_remove("WEBHOOK_TESTKIT_SECRET")
-        .env_remove("STRIPE_WEBHOOK_SECRET");
+        .env_remove("STRIPE_WEBHOOK_SECRET")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy");
     gate
 }
 
@@ -833,6 +901,48 @@ fn a_handler_that_fetches_from_stripe_is_tested_against_a_stand_in() {
         "{}",
         unused.stderr
     );
+}
+
+/// The same handler, but the address of the API is fixed in its code.
+#[test]
+fn a_fixed_api_address_leads_to_the_stand_in_through_the_proxy() {
+    let one = ["--scenario", "subscription-lifecycle", "--api-proxy"];
+    let run = |fixture: &'static str, extra: &'static [&'static str]| {
+        std::thread::spawn(move || run_stored(fixture, &[&one[..], extra].concat()))
+    };
+    let fixed = run("store-fetches-fixed", &["--crash-points", "1"]);
+    let own_roots = run("store-fetches-own-roots", &[]);
+    let unused = run("store", &[]);
+
+    let fixed = fixed.join().expect("gate thread");
+    assert_eq!(fixed.code, Some(0), "{}", fixed.stderr);
+    for check in ["out-of-order", "api-outage", "crash-retry", "stripe-api"] {
+        assert_eq!(fixed.check(check)["status"], "passed", "{check}");
+    }
+    assert_eq!(fixed.check("stripe-api")["warnings"], serde_json::json!([]));
+
+    // The report tells the two reasons apart why nothing reached the stand-in.
+    let own_roots = own_roots.join().expect("gate thread");
+    assert_eq!(own_roots.failed(), ["baseline"], "{}", own_roots.stderr);
+    assert!(
+        own_roots.stderr.contains("refused the certificate"),
+        "{}",
+        own_roots.stderr
+    );
+    let unused = unused.join().expect("gate thread");
+    assert_eq!(unused.code, Some(0), "{}", unused.stderr);
+    assert!(
+        unused.stderr.contains("never connected to api.stripe.com"),
+        "{}",
+        unused.stderr
+    );
+
+    let mut live = gate_command("true", Provider::Stripe, free_port());
+    live.arg("--api-proxy")
+        .env("STRIPE_SECRET_KEY", "rk_live_x");
+    let live = finish(live);
+    assert_eq!(live.code, Some(1), "{}", live.stderr);
+    assert!(live.stderr.contains("STRIPE_SECRET_KEY"), "{}", live.stderr);
 }
 
 /// Refunds and disputes are about a payment that a reordered delivery brings later.

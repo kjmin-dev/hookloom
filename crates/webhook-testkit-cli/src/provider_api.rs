@@ -156,6 +156,11 @@ impl ProviderApi {
         format!("http://{}", self.address)
     }
 
+    /// What the API knows, to answer requests that arrive some other way.
+    pub fn shared(&self) -> Arc<Mutex<State>> {
+        Arc::clone(&self.state)
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -193,6 +198,15 @@ pub const fn display_name(provider: Provider) -> &'static str {
     }
 }
 
+/// Where the provider's real API is.
+pub const fn host(provider: Provider) -> &'static str {
+    match provider {
+        Provider::TossPayments => "api.tosspayments.com",
+        Provider::PortOne => "api.portone.io",
+        _ => "api.stripe.com",
+    }
+}
+
 /// `STRIPE_API_BASE` for `stripe`, and so on.
 pub fn default_env(provider: Provider) -> String {
     format!("{}_API_BASE", provider.as_str().to_ascii_uppercase())
@@ -211,7 +225,7 @@ pub fn check(listen: Option<SocketAddr>, provider: Provider) -> Result<(), Strin
     Err(format!("--api knows only the APIs of {}", known.join(", ")))
 }
 
-async fn answer(
+pub async fn answer(
     state: Arc<Mutex<State>>,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {

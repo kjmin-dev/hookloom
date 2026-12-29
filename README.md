@@ -185,6 +185,8 @@ const api = process.env.STRIPE_API_BASE && new URL(process.env.STRIPE_API_BASE);
 const stripe = new Stripe(key, api ? { host: api.hostname, port: api.port, protocol: 'http' } : {});
 ```
 
+If the address of the API is fixed in your code, use `api-proxy: true` instead. The gate then gives your server an HTTPS proxy and a certificate for this run that lead `api.stripe.com` to the simulated one. This works with most HTTP clients on Linux, but not with those that bring their own root certificates, such as reqwest with `rustls-tls-webpki-roots`; the report tells you when yours is one of them. See [which clients work](docs/design.md#9-ci-gate).
+
 It also fails this API during each event, to see whether a retry finishes the work.
 
 A payment webhook is about an order that already exists. `prepare` creates the orders before each check, from the JSON it reads on its standard input:
