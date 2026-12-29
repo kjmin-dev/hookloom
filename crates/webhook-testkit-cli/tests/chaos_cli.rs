@@ -57,10 +57,10 @@ async fn handle(db: Db, req: Request<Incoming>) -> Response<Full<Bytes>> {
     let raw = collected.to_bytes();
 
     // Verify over the exact bytes before parsing, as every real handler must.
-    let tolerance = if route == "/lenient" {
-        i64::MAX / 2
-    } else {
-        300
+    let tolerance = match route.as_str() {
+        "/lenient" => i64::MAX / 2,
+        "/short-window" => 2,
+        _ => 300,
     };
     if let Err(err) = verify_webhook(
         Provider::Stripe,
@@ -124,6 +124,10 @@ async fn handle(db: Db, req: Request<Incoming>) -> Response<Full<Bytes>> {
                 Err(err) => reply(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
             }
         }
+        "/short-window" => {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            reply(StatusCode::OK, "{\"ok\":true}".to_owned())
+        }
         // Atomic upsert keyed by event ID, returning the stored result for every copy.
         "/idempotent" | "/lenient" => {
             tokio::time::sleep(SIDE_EFFECT).await;
@@ -143,7 +147,11 @@ async fn handle(db: Db, req: Request<Incoming>) -> Response<Full<Bytes>> {
             reply(StatusCode::OK, format!("{{\"order_id\":{id}}}"))
         }
         // Idempotent per event, but crashes when an invoice arrives before its customer.
-        "/ordered" => {
+        // `/ordered/<event type>` takes long to handle that event.
+        route if route.starts_with("/ordered") => {
+            if event["type"].as_str().is_some_and(|t| route.ends_with(t)) {
+                tokio::time::sleep(5 * SIDE_EFFECT).await;
+            }
             let conn = db.lock().expect("db");
             match event["type"].as_str() {
                 Some("customer.created") => {
@@ -372,7 +380,7 @@ async fn out_of_order_and_expired_replays_expose_ordering_and_replay_window_bugs
     // that keeps the recorded order.
     let ids = ["del_evt_customer".to_owned(), "del_evt_invoice".to_owned()];
     let first_event = |seed: u64| {
-        build_chaos_schedule(&ids, ChaosMode::OutOfOrderBurst, 0, seed)[0]
+        build_chaos_schedule(&ids, ChaosMode::OutOfOrder, 0, seed)[0]
             .source_event_id
             .clone()
     };
@@ -384,31 +392,37 @@ async fn out_of_order_and_expired_replays_expose_ordering_and_replay_window_bugs
         .expect("an order-preserving seed");
 
     let base = ["--secret", SECRET, "--mode", "out-of-order", "--count", "2"];
-    let swapped_seed = swapped.to_string();
-    let reordered = chaos_run(args(
-        &vault,
-        format!("http://{addr}/ordered"),
-        &[&base[..], &["--seed", &swapped_seed]].concat(),
-    ))
-    .await;
-    assert_eq!(reordered.code, 3, "{}", reordered.stderr);
-    assert_eq!(finding_kinds(&reordered.report), ["server_error"]);
-    assert_eq!(
-        reordered.report["findings"][0]["source_delivery_id"],
-        "del_evt_invoice"
-    );
-
-    let fresh_dir = dir.path().join("fresh");
-    std::fs::create_dir(&fresh_dir).expect("mkdir");
-    let fresh = spawn_reference_handler(&fresh_dir).await;
-    let kept_seed = kept.to_string();
-    let in_order = chaos_run(args(
-        &vault,
-        format!("http://{}/ordered", fresh.0),
-        &[&base[..], &["--seed", &kept_seed]].concat(),
-    ))
-    .await;
-    assert_eq!(in_order.code, 0, "{}", in_order.stderr);
+    let run = async |name: &str, route: &str, seed: u64| {
+        // A handler that knows no customer yet.
+        let dir = dir.path().join(name);
+        std::fs::create_dir(&dir).expect("mkdir");
+        let (addr, _db) = spawn_reference_handler(&dir).await;
+        let seed = seed.to_string();
+        let args = args(
+            &vault,
+            format!("http://{addr}{route}"),
+            &[&base[..], &["--seed", &seed]].concat(),
+        );
+        chaos_run(args).await
+    };
+    // However long the first event takes, the second must not overtake it: that would undo the
+    // order under test, and hide the bug or report one that is not there.
+    for (name, route) in [("swapped", "/ordered"), ("slow", "/ordered/invoice.paid")] {
+        let reordered = run(name, route, swapped).await;
+        assert_eq!(reordered.code, 3, "{route}: {}", reordered.stderr);
+        assert_eq!(finding_kinds(&reordered.report), ["server_error"]);
+        assert_eq!(
+            reordered.report["findings"][0]["source_delivery_id"],
+            "del_evt_invoice"
+        );
+    }
+    for (name, route) in [
+        ("kept", "/ordered"),
+        ("slow-kept", "/ordered/customer.created"),
+    ] {
+        let in_order = run(name, route, kept).await;
+        assert_eq!(in_order.code, 0, "{route}: {}", in_order.stderr);
+    }
 
     // Expired timestamps: a handler enforcing the 300 s window rejects them (pass); one that
     // skips the timestamp check accepts a 15-minute-old replay (finding).
@@ -429,6 +443,26 @@ async fn out_of_order_and_expired_replays_expose_ordering_and_replay_window_bugs
         finding_kinds(&lenient.report),
         ["accepted_expired_signature", "accepted_expired_signature"]
     );
+}
+
+/// Every answer takes a second, so the last events are sent when a signature from the start of the
+/// run would be older than the handler allows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_outlasts_the_replay_window_keeps_its_signatures_fresh() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (addr, _db) = spawn_reference_handler(dir.path()).await;
+    let events = ["evt_a", "evt_b", "evt_c", "evt_d", "evt_e"].map(|id| (id, "ping"));
+    let vault = seed_vault(dir.path(), &events);
+    let run = chaos_run(args(
+        &vault,
+        format!("http://{addr}/short-window"),
+        &["--secret", SECRET, "--mode", "out-of-order", "--count", "5"],
+    ))
+    .await;
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(statuses(&run.report), BTreeMap::from([(200, 5)]));
+    let sent_at = |i: usize| run.report["deliveries"][i]["dispatched_at_us"].as_u64();
+    assert!(sent_at(4) > Some(4_000_000), "one at a time");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

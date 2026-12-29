@@ -9,7 +9,7 @@ use std::time::Duration;
 use http::Uri;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, oneshot};
 use tokio::time::Instant;
 use webhook_testkit_core::{
     CapturedDelivery, ChaosMode, Provider, ScheduledDelivery, SignedTimestamp, TestkitError,
@@ -304,14 +304,21 @@ pub fn preview(body: &[u8]) -> String {
 }
 
 /// Runs the plan. Every delivery in one `concurrent_group` waits on a shared barrier at
-/// `release + offset_ms` and is dispatched the moment the last member arrives.
+/// `release + offset_ms` and is dispatched the moment the last member arrives. In
+/// [`ChaosMode::OutOfOrder`] it waits for the answer to the previous delivery first.
 pub async fn run_chaos(
     client: &HttpClient,
     config: &ChaosRunConfig,
     sources: &[CapturedDelivery],
     now_sec: i64,
 ) -> Result<ChaosReport, ChaosError> {
+    let started = Instant::now();
     let prepared = prepare(sources, config, now_sec)?;
+    let secret: Option<Arc<str>> = config.secret.as_deref().map(Arc::from);
+    let by_id: BTreeMap<&str, Arc<CapturedDelivery>> = sources
+        .iter()
+        .map(|s| (s.delivery_id.as_str(), Arc::new(s.clone())))
+        .collect();
 
     let mut group_sizes: BTreeMap<u32, usize> = BTreeMap::new();
     for item in &prepared {
@@ -324,13 +331,33 @@ pub async fn run_chaos(
 
     let release = Instant::now() + RELEASE_LEAD;
     let mut tasks = Vec::with_capacity(prepared.len());
-    for item in prepared {
+    let mut previous: Option<oneshot::Receiver<()>> = None;
+    for mut item in prepared {
         let client = client.clone();
+        let source = Arc::clone(&by_id[item.plan.source_event_id.as_str()]);
+        let secret = secret.clone();
+        let (answered, answer) = oneshot::channel();
+        let turn = previous
+            .replace(answer)
+            .filter(|_| config.mode == ChaosMode::OutOfOrder);
         let timeout = config.timeout;
         let barrier = Arc::clone(&barriers[&item.plan.concurrent_group]);
         tasks.push(tokio::spawn(async move {
-            let scheduled = release + Duration::from_millis(u64::from(item.plan.offset_ms));
+            let mut scheduled = release + Duration::from_millis(u64::from(item.plan.offset_ms));
             tokio::time::sleep_until(scheduled).await;
+            if let Some(turn) = turn {
+                // Resolves when the sender is dropped, also if that task failed.
+                let _ = turn.await;
+                scheduled = scheduled.max(Instant::now());
+            }
+            // The wait may have outlasted the replay window: Paddle's SDKs allow 5 s.
+            let waited_sec = started.elapsed().as_secs() as i64;
+            if waited_sec > 0
+                && item.plan.timestamp_override_sec.is_none()
+                && let Ok(fresh) = replay_request(&source, secret.as_deref(), now_sec + waited_sec)
+            {
+                (item.headers, item.body) = fresh;
+            }
             barrier.wait().await;
             let dispatched = Instant::now();
             let url = item.target.to_string();
@@ -343,6 +370,7 @@ pub async fn run_chaos(
                 timeout,
             )
             .await;
+            drop(answered);
             (item.plan, item.method, url, dispatched, scheduled, exchange)
         }));
     }
