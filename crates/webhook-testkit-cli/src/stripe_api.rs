@@ -73,6 +73,10 @@ impl Backend for Store {
             if let Ok(event) = serde_json::from_slice::<Value>(body) {
                 let object = &event["data"]["object"];
                 self.known_inside(object, &mut nested);
+                // An event about the object itself is newer than what an earlier one showed of it.
+                if let Some(shown) = object["id"].as_str().and_then(|id| nested.get_mut(id)) {
+                    shown.clone_from(object);
+                }
                 self.update(object.clone());
                 self.update(event);
             }
@@ -671,6 +675,28 @@ mod tests {
             let event = &store.objects[sent["id"].as_str().expect("id")].value;
             assert_eq!(*event, sent);
         }
+    }
+
+    /// Recorded events: a charge used to carry its refunds, which then had events of their own.
+    #[test]
+    fn the_last_event_that_shows_an_object_decides() {
+        let refund = |status: &str| json!({ "id": "re_1", "object": "refund", "status": status });
+        let charge =
+            json!({ "id": "ch_1", "object": "charge", "refunds": { "data": [refund("pending")] } });
+        let events = [refund("created"), charge, refund("succeeded")]
+            .iter()
+            .enumerate()
+            .map(|(i, object)| {
+                json!({ "id": format!("evt_{i}"), "object": "event", "data": { "object": object } })
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        let bodies: Vec<&[u8]> = events.iter().map(String::as_bytes).collect();
+        let mut store = Store::default();
+        store.add_chain(Vec::new(), &bodies);
+        assert_eq!(store.objects["re_1"].value["status"], "succeeded");
+        let nested = &store.objects["ch_1"].value["refunds"]["data"][0];
+        assert_eq!(nested["status"], "succeeded");
     }
 
     #[test]
