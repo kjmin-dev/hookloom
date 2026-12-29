@@ -137,13 +137,13 @@ The exact captured bytes are re-signed with `--secret` at the current timestamp 
 Add the gate to a GitHub Actions job, after your install and build steps:
 
 ```yaml
-- uses: kjmin-dev/webhook-testkit@v0.1.0
+- uses: kjmin-dev/webhook-testkit@v0.2.0
   with:
     command: npm start
     provider: stripe
 ```
 
-It starts your server and sends signed, simulated Stripe events to `http://localhost:3000/webhooks/stripe`: in order, as concurrent duplicates, out of order, expired, tampered with, and unsigned. The step fails when the route crashes, answers copies of one event differently, or accepts a forgery. Your server receives the signing secret as `STRIPE_WEBHOOK_SECRET`; set `url` and `secret-env` if yours differ. There is no tagged release yet, so pin a commit SHA instead of `main` to keep builds reproducible.
+It starts your server and sends signed, simulated Stripe events to `http://localhost:3000/webhooks/stripe`: in order, as concurrent duplicates, out of order, expired, tampered with, and unsigned. The step fails when the route crashes, answers copies of one event differently, or accepts a forgery. Your server receives the signing secret as `STRIPE_WEBHOOK_SECRET`; set `url` and `secret-env` if yours differ. Pin a release tag or a commit SHA instead of `main` to keep builds reproducible.
 
 If your handler looks up its own data, put that data into the events. All of these are optional, and one per line:
 

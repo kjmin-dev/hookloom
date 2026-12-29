@@ -127,13 +127,13 @@ webhook-testkit chaos run --db webhook-testkit.db \
 GitHub Actions 작업에서 설치와 빌드 단계 뒤에 추가합니다.
 
 ```yaml
-- uses: kjmin-dev/webhook-testkit@v0.1.0
+- uses: kjmin-dev/webhook-testkit@v0.2.0
   with:
     command: npm start
     provider: stripe
 ```
 
-서버를 띄우고 `http://localhost:3000/webhooks/stripe`로 서명된 모의 Stripe 이벤트를 보냅니다. 순서대로, 동시 중복으로, 순서를 바꿔서, 만료된 서명으로, 변조해서, 서명 없이 보냅니다. 라우트가 5xx를 내거나, 같은 이벤트의 사본에 다르게 답하거나, 위조된 요청을 받아들이면 단계가 실패합니다. 서명 시크릿은 서버에 `STRIPE_WEBHOOK_SECRET`으로 전달되며, 주소나 변수 이름이 다르면 `url`과 `secret-env`로 지정합니다. 아직 태그된 릴리스가 없으므로, 빌드를 재현할 수 있게 하려면 `main` 대신 커밋 SHA로 고정합니다.
+서버를 띄우고 `http://localhost:3000/webhooks/stripe`로 서명된 모의 Stripe 이벤트를 보냅니다. 순서대로, 동시 중복으로, 순서를 바꿔서, 만료된 서명으로, 변조해서, 서명 없이 보냅니다. 라우트가 5xx를 내거나, 같은 이벤트의 사본에 다르게 답하거나, 위조된 요청을 받아들이면 단계가 실패합니다. 서명 시크릿은 서버에 `STRIPE_WEBHOOK_SECRET`으로 전달되며, 주소나 변수 이름이 다르면 `url`과 `secret-env`로 지정합니다. 빌드를 재현할 수 있게 하려면 `main` 대신 릴리스 태그나 커밋 SHA로 고정합니다.
 
 핸들러가 자체 데이터를 조회한다면 그 데이터를 이벤트에 넣습니다. 모두 선택 사항이고, 한 줄에 하나씩 적습니다.
 

@@ -1416,7 +1416,7 @@ dependencies = [
 
 [[package]]
 name = "webhook-testkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "clap",
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "webhook-testkit-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "rusqlite",
