@@ -9,7 +9,7 @@ inputs:
     description: Shell command that starts your server, e.g. `npm start`.
     required: true
   provider:
-    description: stripe, paddle, github, standard_webhooks, clerk, linear, shopify or elevenlabs.
+    description: stripe, paddle, polar, tosspayments, portone, shopify, shopify_events, github, standard_webhooks, clerk, linear or elevenlabs.
     required: true
   url:
     description: Webhook route. Defaults to http://localhost:3000/webhooks/<provider>.
@@ -24,7 +24,7 @@ inputs:
     description: Scenarios to fire, one per line. Defaults to every scenario of the provider, or to none with fixtures.
     default: ''
   fixtures:
-    description: JSON files of recorded Stripe events to fire, one per line, relative to working-directory.
+    description: JSON files of recorded events to fire, one per line, relative to working-directory.
     default: ''
   api-version:
     description: Stripe API version to render events in, e.g. 2026-12-16.endive. Use the one your SDK is pinned to.
@@ -35,12 +35,24 @@ inputs:
   set:
     description: Event fields to set, one [EVENT:]PATH=VALUE per line, e.g. checkout.session.completed:data.object.client_reference_id=user_1.
     default: ''
+  amount:
+    description: What the order of a tosspayments or portone payment costs, in won. Defaults to 15000.
+    default: ''
+  api:
+    description: Set to true to run a stand-in for the API of stripe, tosspayments or portone that knows the simulated objects, for a handler that fetches them.
+    default: 'false'
+  api-env:
+    description: Variable your server reads the address of that API from. Defaults to <PROVIDER>_API_BASE, e.g. STRIPE_API_BASE.
+    default: ''
   stripe-api:
-    description: Set to true to run a stand-in for the Stripe API that knows the simulated objects, for a handler that fetches them.
+    description: The older name of api.
     default: 'false'
   stripe-api-env:
-    description: Variable your server reads the address of that API from, to pass to the Stripe SDK as the API base.
-    default: STRIPE_API_BASE
+    description: The older name of api-env.
+    default: ''
+  prepare:
+    description: Shell command that creates what the events refer to, such as the orders being paid. Runs before every check and reads the events and API objects as JSON from its standard input.
+    default: ''
   skip:
     description: Checks to leave out, one per line (duplicate-storm, twin-events, api-outage, out-of-order, expired-timestamp, tampered-body, missing-signature).
     default: ''
@@ -108,8 +120,10 @@ runs:
         GATE_API_VERSION: ${{ inputs.api-version }}
         GATE_IDS: ${{ inputs.ids }}
         GATE_SET: ${{ inputs.set }}
-        GATE_STRIPE_API: ${{ inputs.stripe-api }}
-        GATE_STRIPE_API_ENV: ${{ inputs.stripe-api-env }}
+        GATE_AMOUNT: ${{ inputs.amount }}
+        GATE_API: ${{ inputs.api == 'true' || inputs.stripe-api == 'true' }}
+        GATE_API_ENV: ${{ inputs.api-env || inputs.stripe-api-env }}
+        GATE_PREPARE: ${{ inputs.prepare }}
         GATE_SKIP: ${{ inputs.skip }}
         GATE_ASSERT: ${{ inputs.assert }}
         GATE_STATE: ${{ inputs.state }}

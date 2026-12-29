@@ -28,7 +28,10 @@ add_each --secret-env "$GATE_SECRET_ENV"
 add_each --skip "$GATE_SKIP"
 
 if [[ -n $GATE_API_VERSION ]]; then args+=(--api-version "$GATE_API_VERSION"); fi
-if [[ $GATE_STRIPE_API == true ]]; then args+=(--stripe-api --stripe-api-env "$GATE_STRIPE_API_ENV"); fi
+if [[ -n $GATE_AMOUNT ]]; then args+=(--amount "$GATE_AMOUNT"); fi
+if [[ $GATE_API == true ]]; then args+=(--api); fi
+if [[ -n $GATE_API_ENV ]]; then args+=(--api-env "$GATE_API_ENV"); fi
+if [[ -n $GATE_PREPARE ]]; then args+=(--prepare "$GATE_PREPARE"); fi
 if [[ -n $GATE_URL ]]; then args+=(--url "$GATE_URL"); fi
 if [[ -n $GATE_ASSERT ]]; then args+=(--assert "$GATE_ASSERT"); fi
 if [[ -n $GATE_STATE ]]; then args+=(--state "$GATE_STATE" --crash-points "$GATE_CRASH_POINTS"); fi

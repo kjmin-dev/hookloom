@@ -4,7 +4,7 @@
 
 웹훅(Webhook) 개발과 검증을 위한 로컬 퍼스트 와이어탭 · 셀프호스트 Cloudflare Workers/Durable Objects 터널 · 상수 시간 HMAC 서명 검증기 · 멱등성 카오스 스튜디오입니다.
 
-외부 SaaS 터널 계정에 종속되지 않고 오프라인에서도 Rust 단일 바이너리(`webhook-testkit`)만으로 Stripe, Paddle, GitHub, Standard Webhooks, Clerk(Svix), Linear, Shopify, ElevenLabs 서명 생성·검증, 실제와 같은 서명된 이벤트 체인 시뮬레이션(`webhook-testkit simulate`), 멱등성 스트레스 테스트(동시 중복 폭격, 이벤트 역순 도착, 만료 타임스탬프 재생, 지연 지터)를 수행할 수 있으며, 실제 외부 수신이 필요할 때는 레포 내 Cloudflare Worker + Durable Object를 본인 계정에 배포해 원본 바이트 손실 없이 연결합니다.
+외부 SaaS 터널 계정에 종속되지 않고 오프라인에서도 Rust 단일 바이너리(`webhook-testkit`)만으로 Stripe, Paddle, Polar, 토스페이먼츠, 포트원, Shopify, GitHub, Standard Webhooks, Clerk(Svix), Linear, ElevenLabs 서명 생성·검증, 실제와 같은 서명된 이벤트 체인 시뮬레이션(`webhook-testkit simulate`), 멱등성 스트레스 테스트(동시 중복 폭격, 이벤트 역순 도착, 만료 타임스탬프 재생, 지연 지터)를 수행할 수 있으며, 실제 외부 수신이 필요할 때는 레포 내 Cloudflare Worker + Durable Object를 본인 계정에 배포해 원본 바이트 손실 없이 연결합니다.
 
 - [설계 문서](docs/design.md) — 원본 바이트(Raw-byte) 보존 원칙, 상수 시간 HMAC 비교, 카오스 스케줄러, DO 터널 프로토콜 명세
 - [로드맵 및 검증 기준](ROADMAP.md) — 마일스톤과 보안·정합성 검증 게이트
@@ -14,7 +14,7 @@
 
 | 경로                          | 스택                                                | 역할                                                                                                                                |
 | ----------------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `crates/webhook-testkit-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | 8개 프로바이더 상수 시간 HMAC 서명·검증, `CaptureStore`, 카오스 플래너, 시뮬레이션 시나리오                                         |
+| `crates/webhook-testkit-core` | Rust 1.100, SQLite WAL, SHA-256, Base64             | 프로바이더별 상수 시간 HMAC 서명·검증, `CaptureStore`, 카오스 플래너, 시뮬레이션 시나리오                                           |
 | `crates/webhook-testkit-cli`  | Rust 1.100, Hyper, Tokio, Clap                      | `webhook-testkit` CLI 및 로컬 HTTP 와이어탭 (`listen`, `connect`, `simulate`, `chaos plan`, `chaos run`, `ci-gate`, `sign`, `seed`) |
 | `packages/codegen`            | TypeScript 7.1 (`tsrs`)                             | `@webhook-testkit/codegen` 다중 샘플 Zod 스키마 추론기 및 Vitest 멱등성 회귀 테스트 생성기                                          |
 | `apps/relay-worker`           | Cloudflare Workers, Durable Objects, TypeScript 7.1 | 원클릭 셀프호스트 WebSocket 엣지 릴레이                                                                                             |
@@ -38,6 +38,16 @@ webhook-testkit listen --forward http://localhost:3000 --secret whsec_...
 ```
 
 앱은 원본 바이트와 헤더를 그대로 받고, Stripe는 앱의 응답을 받으며, 모든 전달은 콘솔과 `chaos run`에서 쓸 수 있도록 `webhook-testkit.db`에 남습니다. `--secret`은 `stripe listen`이 출력하는 값이고, 캡처에 검증 여부를 표시하는 데만 씁니다. 릴레이도 Cloudflare 계정도 필요 없습니다.
+
+로컬 주소로 테스트 이벤트를 보내 주는 도구는 다른 프로바이더에도 있습니다. 앱 대신 와이어탭을 가리키게 합니다.
+
+| 프로바이더 | 명령                                                                                                                                           | `listen`의 `--secret`                |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| Polar      | `polar webhook listen http://localhost:4242/webhooks/polar`, 이어서 `polar webhook trigger order.paid`                                         | 명령이 출력하는 값(`--print-secret`) |
+| GitHub     | `gh webhook forward --repo=OWNER/REPO --events=push --url=http://localhost:4242/webhooks/github --secret=dev`(확장 `cli/gh-webhook`)           | 직접 지정한 값                       |
+| Shopify    | `shopify app webhook trigger --topic=orders/create --api-version=2026-10 --address=http://localhost:4242/webhooks/shopify --client-secret=dev` | 직접 지정한 값                       |
+
+Paddle 시뮬레이터, 포트원 콘솔의 호출 테스트, 토스페이먼츠는 공개 주소로만 보내므로 아래 릴레이로 받습니다.
 
 ## 내 릴레이로 실제 웹훅 받기
 
@@ -64,6 +74,8 @@ webhook-testkit connect \
 
 릴레이·CLI·HMAC 검증 타깃 전체 경로를 로컬 workerd에서 확인하려면 `mise run e2e:tunnel`을 실행합니다.
 
+포트원은 `--provider portone`을 함께 지정합니다. 헤더만으로는 다른 Standard Webhooks 발신자와 구별되지 않습니다.
+
 ## 프로바이더 이벤트 체인 오프라인 시뮬레이션
 
 프로바이더 계정 없이 실제와 같은 서명된 이벤트 체인을 핸들러로 보냅니다.
@@ -74,7 +86,7 @@ webhook-testkit simulate stripe subscription-lifecycle \
 webhook-testkit simulate --list
 ```
 
-한 체인의 이벤트들은 같은 고객·구독·주문·이슈 ID를 공유하고, 프로바이더 고유 메타데이터 헤더를 달며, 현재 시각까지 1초 간격 타임스탬프로 원본 바이트에 서명됩니다. 시나리오는 Stripe(`subscription-lifecycle`, `payment-failure`), Paddle, GitHub(`pull-request-lifecycle`), Standard Webhooks, Clerk(`user-lifecycle`), Linear(`issue-lifecycle`), Shopify(`order-lifecycle`), ElevenLabs(`post-call`, `call-failure`)를 제공합니다. 2xx가 아닌 응답이 하나라도 있으면 종료 코드 `3`으로 끝납니다. `--dry-run`은 서명된 요청을 출력만 하고, `--seed`와 `--at`으로 바이트를 재현할 수 있으며, `--db webhook-testkit.db`로 기록하면 `chaos run`으로 다시 재전송할 수 있습니다. 자세한 내용은 [설계 문서](docs/design.md#7-offline-provider-simulation)에 있습니다.
+한 체인의 이벤트들은 같은 고객·구독·주문·이슈 ID를 공유하고, 프로바이더 고유 메타데이터 헤더를 달며, 보내는 순간에 원본 바이트로 서명됩니다. 시나리오는 구독의 갱신·결제 실패·해지(Stripe, Paddle, Polar), 카드 결제·가상계좌·취소(토스페이먼츠, 포트원), 주문과 상품 변경(Shopify), 풀 리퀘스트(GitHub)를 다루고, Standard Webhooks, Clerk, Linear, ElevenLabs도 지원합니다. 2xx가 아닌 응답이 하나라도 있으면 종료 코드 `3`으로 끝납니다. `--dry-run`은 서명된 요청을 출력만 하고, `--seed`와 `--at`으로 바이트를 재현할 수 있으며, `--db webhook-testkit.db`로 기록하면 `chaos run`으로 다시 재전송할 수 있습니다. 자세한 내용은 [설계 문서](docs/design.md#7-offline-provider-simulation)에 있습니다.
 
 핸들러가 조회하는 사용자와 가격을 찾을 수 있도록 Stripe 이벤트를 내 백엔드에 맞춥니다.
 
@@ -86,7 +98,17 @@ webhook-testkit simulate stripe subscription-lifecycle \
   --set checkout.session.completed:data.object.client_reference_id=user_1
 ```
 
-`--api-version`의 기본값은 `2026-12-16.endive`이며, SDK가 고정한 버전을 지정합니다. Go와 .NET SDK는 릴리스 계열이 다른 이벤트를 거부합니다. 핸들러가 Stripe에서 객체를 조회한다면 `--stripe-api`를 추가하고 SDK가 `http://127.0.0.1:12111`을 쓰게 합니다. 시나리오에 없는 이벤트는 `stripe events list`나 `webhook-testkit export`(내 캡처)로 만든 파일을 `--fixture events.json`으로 보냅니다.
+`--api-version`의 기본값은 `2026-12-16.endive`이며, SDK가 고정한 버전을 지정합니다. Go와 .NET SDK는 릴리스 계열이 다른 이벤트를 거부합니다. 핸들러가 Stripe에서 객체를 조회한다면 `--api`를 추가하고 SDK가 `http://127.0.0.1:12111`을 쓰게 합니다.
+
+토스페이먼츠와 포트원은 금액을 믿기 전에 결제를 조회하라고 안내합니다. `--api`는 이 조회 요청에도 답하며, 내 데이터베이스에 있는 주문의 결제로 만들 수 있습니다.
+
+```sh
+webhook-testkit simulate tosspayments virtual-account \
+  --target http://localhost:3000/webhooks/tosspayments --secret <보안 키> \
+  --api --order-id order-2026-0001 --amount 42000
+```
+
+시나리오에 없는 이벤트는 프로바이더에 관계없이 실제 이벤트를 `--fixture events.json`으로 보냅니다. `webhook-testkit export`가 내 캡처로 이 파일을 만들고, `stripe events list`나 `paddle simulation-run-events list … -o json` 등 [공식 도구의 출력](docs/design.md#7-offline-provider-simulation)도 그대로 읽습니다.
 
 ## 캡처를 chaos 조건으로 재전송하기
 
@@ -137,7 +159,7 @@ settle: test "$(redis-cli llen webhooks)" = 0
 핸들러가 Stripe에서 객체를 조회한다면, 시뮬레이션한 객체를 아는 API를 게이트가 띄우게 하고 그 주소(`STRIPE_API_BASE`)를 SDK에 넘깁니다.
 
 ```yaml
-stripe-api: true
+api: true
 ```
 
 ```js
@@ -146,6 +168,26 @@ const stripe = new Stripe(key, api ? { host: api.hostname, port: api.port, proto
 ```
 
 이벤트마다 이 API를 실패시켜, 재시도했을 때 작업이 마무리되는지도 확인합니다.
+
+결제 웹훅은 이미 만들어 둔 주문에 대한 것입니다. `prepare`에 지정한 명령이 검사마다 표준 입력으로 받은 JSON을 보고 주문을 먼저 만듭니다.
+
+```yaml
+command: npm start
+provider: portone # 또는 tosspayments
+api: true # 서버는 PORTONE_API_BASE나 TOSSPAYMENTS_API_BASE로 주소를 받습니다
+amount: 42000
+prepare: node test/create-orders.mjs
+```
+
+```js
+// test/create-orders.mjs
+for (const { objects } of JSON.parse(await new Response(process.stdin).text())) {
+  for (const payment of objects) {
+    if (payment.amount) await db.createOrder(payment.id, payment.amount.total);
+    // 토스페이먼츠: payment.orderId, payment.totalAmount
+  }
+}
+```
 
 늦게 도착한 이벤트가 이기는 핸들러는 이렇게 실패합니다.
 

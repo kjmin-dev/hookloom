@@ -4,7 +4,7 @@
 
 Local-first webhook wiretap, self-hosted Cloudflare Workers + Durable Objects tunnel, constant-time HMAC verifier, and idempotency chaos studio.
 
-Webhook Testkit captures exact raw webhook payload bytes before any JSON re-serialization, verifies provider signatures (Stripe, Paddle, GitHub, Standard Webhooks, Clerk / Svix, Linear, Shopify, ElevenLabs) in constant time with replay-window enforcement, fires realistic signed provider event chains offline (`webhook-testkit simulate`), stress-tests local handlers with seeded chaos schedules (`DuplicateStorm`, `OutOfOrderBurst`, `ExpiredTimestampReplay`, `LatencyJitter`), and compiles multi-sample captures directly into Zod schemas and ready-to-run Vitest idempotency regression suites.
+Webhook Testkit captures exact raw webhook payload bytes before any JSON re-serialization, verifies provider signatures (Stripe, Paddle, Polar, Toss Payments, PortOne, Shopify, GitHub, Standard Webhooks, Clerk / Svix, Linear, ElevenLabs) in constant time with replay-window enforcement, fires realistic signed provider event chains offline (`webhook-testkit simulate`), stress-tests local handlers with seeded chaos schedules (`DuplicateStorm`, `OutOfOrderBurst`, `ExpiredTimestampReplay`, `LatencyJitter`), and compiles multi-sample captures directly into Zod schemas and ready-to-run Vitest idempotency regression suites.
 
 - [Wiretap, HMAC, and chaos architecture](docs/design.md) — raw-byte preservation invariants, dual-mode local + self-hosted Durable Object tunnel protocol, and chaos planner semantics.
 - [Roadmap and acceptance gates](ROADMAP.md) — milestone plan and cryptographic/chaos verification targets.
@@ -49,6 +49,16 @@ webhook-testkit listen --forward http://localhost:3000 --secret whsec_...
 
 Your app gets the exact bytes and headers, Stripe gets your app's answer, and every delivery is kept in `webhook-testkit.db` for the console and `chaos run`. `--secret` is the one `stripe listen` prints, and is only used to mark captures as verified. No relay and no Cloudflare account are needed.
 
+Other providers have a tool that delivers test events to a local address too. Point it at the wiretap instead of your app:
+
+| Provider | Command                                                                                                                                        | `--secret` for `listen`              |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| Polar    | `polar webhook listen http://localhost:4242/webhooks/polar`, then `polar webhook trigger order.paid`                                           | The one it prints (`--print-secret`) |
+| GitHub   | `gh webhook forward --repo=OWNER/REPO --events=push --url=http://localhost:4242/webhooks/github --secret=dev` (extension `cli/gh-webhook`)     | The one you give it                  |
+| Shopify  | `shopify app webhook trigger --topic=orders/create --api-version=2026-10 --address=http://localhost:4242/webhooks/shopify --client-secret=dev` | The one you give it                  |
+
+Paddle's simulator, the PortOne console and Toss Payments send to public addresses only. Receive those through a relay.
+
 ## Receive real webhooks through your own relay
 
 Deploy the relay Worker to your Cloudflare account and give it a token:
@@ -74,6 +84,8 @@ Each delivery reaches your app with the exact bytes and headers the provider sen
 
 To run the whole path locally on workerd (relay, CLI and an HMAC-verifying target), run `mise run e2e:tunnel`.
 
+For PortOne, add `--provider portone`: its deliveries look like any Standard Webhooks sender's.
+
 ## Simulate provider event chains offline
 
 Fire a realistic, signed event chain at your handler without any provider account:
@@ -84,7 +96,7 @@ webhook-testkit simulate stripe subscription-lifecycle \
 webhook-testkit simulate --list
 ```
 
-Each chain shares its customer, subscription, order or issue IDs across events, carries the provider's own metadata headers, and is signed over the exact bytes at timestamps one second apart ending now. Scenarios cover Stripe (`subscription-lifecycle`, `payment-failure`), Paddle, GitHub (`pull-request-lifecycle`), Standard Webhooks, Clerk (`user-lifecycle`), Linear (`issue-lifecycle`), Shopify (`order-lifecycle`) and ElevenLabs (`post-call`, `call-failure`). The command exits `3` if any delivery is not answered with a 2xx. `--dry-run` prints the signed requests, `--seed` and `--at` make the bytes reproducible, and `--db webhook-testkit.db` records the chain so `chaos run` can replay it. Details are in [docs/design.md](docs/design.md#7-offline-provider-simulation).
+Each chain shares its customer, subscription, order or issue IDs across events, carries the provider's own metadata headers, and is signed over the exact bytes when it is sent. Scenarios cover subscriptions with renewals, failed payments and cancellations (Stripe, Paddle, Polar), card payments, virtual accounts and refunds (Toss Payments, PortOne), orders and product changes (Shopify), pull requests (GitHub), and more for Standard Webhooks, Clerk, Linear and ElevenLabs. The command exits `3` if any delivery is not answered with a 2xx. `--dry-run` prints the signed requests, `--seed` and `--at` make the bytes reproducible, and `--db webhook-testkit.db` records the chain so `chaos run` can replay it. Details are in [docs/design.md](docs/design.md#7-offline-provider-simulation).
 
 Make Stripe events match your backend, so that it finds the user and the price it looks up:
 
@@ -96,7 +108,17 @@ webhook-testkit simulate stripe subscription-lifecycle \
   --set checkout.session.completed:data.object.client_reference_id=user_1
 ```
 
-`--api-version` defaults to `2026-12-16.endive`. Use the version your SDK is pinned to: the Go and .NET SDKs reject events from another release train. If your handler fetches objects from Stripe, add `--stripe-api` and point your SDK at `http://127.0.0.1:12111`. For events the scenarios do not cover, send real ones with `--fixture events.json`, written by `stripe events list` or by `webhook-testkit export` from your captures.
+`--api-version` defaults to `2026-12-16.endive`. Use the version your SDK is pinned to: the Go and .NET SDKs reject events from another release train. If your handler fetches objects from Stripe, add `--api` and point your SDK at `http://127.0.0.1:12111`.
+
+Toss Payments and PortOne tell you to look a payment up before you trust its amount. `--api` answers those requests too, and the payment can be for an order in your database:
+
+```sh
+webhook-testkit simulate tosspayments virtual-account \
+  --target http://localhost:3000/webhooks/tosspayments --secret <security key> \
+  --api --order-id order-2026-0001 --amount 42000
+```
+
+For events the scenarios do not cover, send real ones of any provider with `--fixture events.json`. `webhook-testkit export` writes such a file from your captures, and the output of `stripe events list`, `paddle simulation-run-events list … -o json` and [others](docs/design.md#7-offline-provider-simulation) is read as it is.
 
 ## Replay captures under chaos
 
@@ -147,7 +169,7 @@ settle: test "$(redis-cli llen webhooks)" = 0
 If your handler fetches objects from Stripe, let the gate run an API that knows the simulated ones, and pass its address (`STRIPE_API_BASE`) to your SDK:
 
 ```yaml
-stripe-api: true
+api: true
 ```
 
 ```js
@@ -156,6 +178,26 @@ const stripe = new Stripe(key, api ? { host: api.hostname, port: api.port, proto
 ```
 
 It also fails this API during each event, to see whether a retry finishes the work.
+
+A payment webhook is about an order that already exists. `prepare` creates the orders before each check, from the JSON it reads on its standard input:
+
+```yaml
+command: npm start
+provider: portone # or tosspayments
+api: true # your server gets PORTONE_API_BASE or TOSSPAYMENTS_API_BASE
+amount: 42000
+prepare: node test/create-orders.mjs
+```
+
+```js
+// test/create-orders.mjs
+for (const { objects } of JSON.parse(await new Response(process.stdin).text())) {
+  for (const payment of objects) {
+    if (payment.amount) await db.createOrder(payment.id, payment.amount.total);
+    // Toss Payments: payment.orderId, payment.totalAmount
+  }
+}
+```
 
 A handler that lets the last event to arrive win fails like this:
 
