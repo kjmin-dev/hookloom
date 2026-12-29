@@ -5,21 +5,15 @@
 //! refused and reported, never answered with made-up data.
 
 use std::collections::BTreeMap;
-use std::convert::Infallible;
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use http::header::AUTHORIZATION;
-use http::{Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt as _, Full};
-use hyper::body::{Bytes, Incoming};
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use http::{Method, Response, StatusCode};
+use http_body_util::Full;
+use hyper::body::Bytes;
 use serde_json::{Map, Value, json};
-use tokio::net::TcpListener;
 use webhook_testkit_core::simulate::ApiObject;
 
 use crate::json_reply;
+use crate::provider_api::{Backend, Call, Refusal, percent_decode};
 
 /// Collections that exist even when no chain has an object of that type.
 const TYPES: [&str; 14] = [
@@ -39,168 +33,69 @@ const TYPES: [&str; 14] = [
     "subscription_item",
 ];
 
-/// The API while it runs. It stops when this is dropped.
-pub struct StripeApi {
-    address: SocketAddr,
-    state: Arc<Mutex<Store>>,
-    server: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for StripeApi {
-    fn drop(&mut self) {
-        self.server.abort();
+fn unsupported(message: impl Into<String>) -> Refusal {
+    Refusal {
+        status: StatusCode::BAD_REQUEST,
+        code: "webhook_testkit_unsupported",
+        message: message.into(),
     }
 }
 
-/// What the handler asked for, for the report.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Usage {
-    pub requests: u64,
-    /// Requests that did not get what Stripe would have returned, and how often.
-    pub refused: BTreeMap<String, u64>,
-}
-
-impl Usage {
-    /// The refused requests, one per line of a report.
-    pub fn notes(&self) -> impl Iterator<Item = String> {
-        self.refused
-            .iter()
-            .map(|(request, times)| format!("{request} ({times}×)"))
+fn missing(kind: &str, id: &str) -> Refusal {
+    Refusal {
+        status: StatusCode::NOT_FOUND,
+        code: "resource_missing",
+        message: format!("No such {kind}: '{id}'"),
     }
 }
 
-impl StripeApi {
-    pub async fn start(listen: SocketAddr) -> std::io::Result<Self> {
-        let listener = TcpListener::bind(listen).await?;
-        let address = listener.local_addr()?;
-        let state = Arc::new(Mutex::new(Store::default()));
-        let shared = Arc::clone(&state);
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    continue;
-                };
-                let state = Arc::clone(&shared);
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req| answer(Arc::clone(&state), req));
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
-                });
-            }
-        });
-        Ok(Self {
-            address,
-            state,
-            server,
-        })
-    }
+#[derive(Default)]
+pub struct Store {
+    objects: BTreeMap<String, ApiObject>,
+}
 
-    /// What an SDK takes as its API base.
-    pub fn base_url(&self) -> String {
-        format!("http://{}", self.address)
-    }
-
-    fn store(&self) -> MutexGuard<'_, Store> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Adds a chain: the objects behind it, then what its events say about them. The API is always
-    /// ahead of the deliveries: it returns every object as the last event left it.
-    pub fn add_chain<'a>(
-        &self,
-        objects: Vec<ApiObject>,
-        event_bodies: impl IntoIterator<Item = &'a [u8]>,
-    ) {
-        let mut store = self.store();
+impl Backend for Store {
+    fn add_chain(&mut self, objects: Vec<ApiObject>, events: &[&[u8]]) {
         for object in objects {
-            store.put(object.value, object.expandable);
+            self.put(object.value, object.expandable);
         }
-        for body in event_bodies {
+        for body in events {
             if let Ok(event) = serde_json::from_slice::<Value>(body) {
-                store.update(event["data"]["object"].clone());
-                store.update(event);
+                self.update(event["data"]["object"].clone());
+                self.update(event);
             }
         }
     }
 
-    /// Adds an event without letting it change its object: a repeated one tells nothing new.
-    pub fn add_event(&self, body: &[u8]) {
-        if let Ok(event) = serde_json::from_slice(body) {
-            self.store().update(event);
+    fn add_event(&mut self, event: &[u8]) {
+        if let Ok(event) = serde_json::from_slice(event) {
+            self.update(event);
         }
     }
 
-    /// While there is an outage, every request gets a 500.
-    pub fn set_outage(&self, outage: bool) {
-        self.store().outage = outage;
-    }
-
-    pub fn usage(&self) -> Usage {
-        self.store().usage.clone()
-    }
-}
-
-async fn answer(
-    state: Arc<Mutex<Store>>,
-    req: Request<Incoming>,
-) -> Result<Response<Full<Bytes>>, Infallible> {
-    let (parts, body) = req.into_parts();
-    let body = body
-        .collect()
-        .await
-        .map_or_default(http_body_util::Collected::to_bytes);
-    let mut params = parse_form(parts.uri.query().unwrap_or_default());
-    params.extend(parse_form(&String::from_utf8_lossy(&body)));
-    let result = {
-        let mut store = state.lock().unwrap_or_else(PoisonError::into_inner);
-        if parts.headers.contains_key(AUTHORIZATION) {
-            store.respond(&parts.method, parts.uri.path(), &params)
-        } else {
-            Err(Refusal {
+    fn respond(&mut self, call: &Call<'_>) -> Result<Value, Refusal> {
+        if call.authorization.is_none() {
+            return Err(Refusal {
                 status: StatusCode::UNAUTHORIZED,
                 code: "api_key_missing",
                 message: "You did not provide an API key.".to_owned(),
-            })
+            });
         }
-    };
-    Ok(match result {
-        Ok(value) => json_reply(StatusCode::OK, &value),
-        Err(refusal) => refusal.into_response(),
-    })
-}
-
-struct Refusal {
-    status: StatusCode,
-    code: &'static str,
-    message: String,
-}
-
-impl Refusal {
-    fn unsupported(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            code: "webhook_testkit_unsupported",
-            message: message.into(),
-        }
+        let mut params = parse_form(call.query);
+        params.extend(parse_form(&String::from_utf8_lossy(call.body)));
+        self.route(call.method, call.path, &params)
     }
 
-    fn missing(kind: &str, id: &str) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            code: "resource_missing",
-            message: format!("No such {kind}: '{id}'"),
-        }
-    }
-
-    fn into_response(self) -> Response<Full<Bytes>> {
-        let kind = if self.status.is_server_error() {
+    fn error(&self, refusal: &Refusal) -> Response<Full<Bytes>> {
+        let kind = if refusal.status.is_server_error() {
             "api_error"
         } else {
             "invalid_request_error"
         };
-        let body = json!({ "error": { "code": self.code, "message": self.message, "type": kind } });
-        let mut response = json_reply(self.status, &body);
+        let body = json!({
+            "error": { "code": refusal.code, "message": refusal.message, "type": kind }
+        });
+        let mut response = json_reply(refusal.status, &body);
         // The SDKs obey this header. Their own retries would only slow the checks down.
         response.headers_mut().insert(
             "stripe-should-retry",
@@ -208,13 +103,6 @@ impl Refusal {
         );
         response
     }
-}
-
-#[derive(Default)]
-struct Store {
-    objects: BTreeMap<String, ApiObject>,
-    usage: Usage,
-    outage: bool,
 }
 
 type Params = [(String, String)];
@@ -235,33 +123,16 @@ impl Store {
         self.put(value, expandable);
     }
 
-    fn respond(&mut self, method: &Method, path: &str, params: &Params) -> Result<Value, Refusal> {
-        self.usage.requests += 1;
-        if self.outage {
-            return Err(Refusal {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                code: "webhook_testkit_outage",
-                message: "webhook-testkit simulates an outage of the Stripe API".to_owned(),
-            });
-        }
-        let result = self.route(method, path, params);
-        if let Err(refusal) = &result {
-            let note = format!("{method} {path}: {}", refusal.message);
-            *self.usage.refused.entry(note).or_default() += 1;
-        }
-        result
-    }
-
     fn route(&mut self, method: &Method, path: &str, params: &Params) -> Result<Value, Refusal> {
-        let unsupported =
-            || Refusal::unsupported("webhook-testkit's Stripe API does not implement this request");
-        let rest = path.strip_prefix("/v1/").ok_or_else(unsupported)?;
-        let (kind, rest) = self.collection(rest).ok_or_else(unsupported)?;
+        let not_implemented =
+            || unsupported("webhook-testkit's Stripe API does not implement this request");
+        let rest = path.strip_prefix("/v1/").ok_or_else(not_implemented)?;
+        let (kind, rest) = self.collection(rest).ok_or_else(not_implemented)?;
         let mut segments = rest.split('/').filter(|s| !s.is_empty());
         let (id, nested, end) = (segments.next(), segments.next(), segments.next());
         let mut value = match (method, id, nested, end) {
             (&Method::GET, None, ..) => self.list(&kind, params)?,
-            (&Method::GET, Some("search"), ..) => return Err(unsupported()),
+            (&Method::GET, Some("search"), ..) => return Err(not_implemented()),
             (&Method::GET, Some(id), None, _) => self.get(&kind, id)?.value.clone(),
             (&Method::GET, Some(id), Some(field), None) => {
                 let object = self.get(&kind, id)?;
@@ -271,18 +142,17 @@ impl Store {
                     .or_else(|| object.expandable.get(field))
                     .filter(|list| list["object"] == "list")
                     .cloned()
-                    .ok_or_else(unsupported)?
+                    .ok_or_else(not_implemented)?
             }
             (&Method::POST, Some(id), None, _) => self.modify(&kind, id, params)?,
             (&Method::DELETE, Some(id), None, _) if kind == "subscription" => self.cancel(id)?,
-            _ => return Err(unsupported()),
+            _ => return Err(not_implemented()),
         };
         for (key, path) in params {
             if key.starts_with("expand[") {
                 let steps: Vec<&str> = path.split('.').collect();
-                self.expand(&mut value, &steps).map_err(|reason| {
-                    Refusal::unsupported(format!("cannot expand {path}: {reason}"))
-                })?;
+                self.expand(&mut value, &steps)
+                    .map_err(|reason| unsupported(format!("cannot expand {path}: {reason}")))?;
             }
         }
         Ok(value)
@@ -304,7 +174,7 @@ impl Store {
         self.objects
             .get(id)
             .filter(|object| object.value["object"] == kind)
-            .ok_or_else(|| Refusal::missing(kind, id))
+            .ok_or_else(|| missing(kind, id))
     }
 
     fn list(&self, kind: &str, params: &Params) -> Result<Value, Refusal> {
@@ -330,7 +200,7 @@ impl Store {
             .collect();
         for (key, _) in &filters {
             if !found.is_empty() && !found.iter().any(|value| field(value, key).is_some()) {
-                return Err(Refusal::unsupported(format!(
+                return Err(unsupported(format!(
                     "webhook-testkit's Stripe API cannot filter by `{key}`"
                 )));
             }
@@ -393,7 +263,7 @@ impl Store {
                 _ => None,
             };
             value[key.as_str()] = new.ok_or_else(|| {
-                Refusal::unsupported(format!("webhook-testkit's Stripe API cannot set `{key}`"))
+                unsupported(format!("webhook-testkit's Stripe API cannot set `{key}`"))
             })?;
         }
         self.update(value.clone());
@@ -477,40 +347,23 @@ fn parse_form(text: &str) -> Vec<(String, String)> {
         .filter(|pair| !pair.is_empty())
         .map(|pair| {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            (percent_decode(key), percent_decode(value))
+            // In a form, unlike in a path, a plus sign is a space.
+            let decode = |text: &str| percent_decode(&text.replace('+', " "));
+            (decode(key), decode(value))
         })
         .collect()
-}
-
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let escaped = (bytes[i] == b'%')
-            .then(|| text.get(i + 1..i + 3))
-            .flatten()
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        if let Some(byte) = escaped {
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use webhook_testkit_core::Provider;
-    use webhook_testkit_core::simulate::{ScenarioOptions, build_scenario, stripe_api_objects};
+    use webhook_testkit_core::simulate::{ScenarioOptions, api_objects, build_scenario};
 
     use super::*;
+    use crate::provider_api::State;
 
     struct Fixture {
-        store: Store,
+        api: State,
         /// IDs by object type.
         ids: BTreeMap<String, String>,
     }
@@ -524,10 +377,10 @@ mod tests {
                     api_version: api_version.parse().expect("version"),
                     pinned_ids: Vec::new(),
                 },
-                overrides: Vec::new(),
+                ..ScenarioOptions::default()
             };
             let mut store = Store::default();
-            for object in stripe_api_objects(scenario, &options).expect("objects") {
+            for object in api_objects(Provider::Stripe, scenario, &options).expect("objects") {
                 store.put(object.value, object.expandable);
             }
             for event in build_scenario(Provider::Stripe, scenario, &options).expect("events") {
@@ -546,7 +399,10 @@ mod tests {
                 .iter()
                 .filter_map(|(id, o)| Some((o.value["object"].as_str()?.to_owned(), id.clone())))
                 .collect();
-            Self { store, ids }
+            Self {
+                api: State::new(Box::new(store)),
+                ids,
+            }
         }
 
         fn call(&mut self, request: &str) -> Result<Value, String> {
@@ -556,8 +412,14 @@ mod tests {
             }
             let (method, target) = request.split_once(' ').expect("METHOD /path");
             let (path, query) = target.split_once('?').unwrap_or((target, ""));
-            self.store
-                .respond(&method.parse().expect("method"), path, &parse_form(query))
+            self.api
+                .respond(&Call {
+                    method: &method.parse().expect("method"),
+                    path,
+                    query,
+                    body: b"",
+                    authorization: Some("Bearer sk_test_x"),
+                })
                 .map_err(|refusal| format!("{} {}", refusal.status.as_u16(), refusal.message))
         }
 
@@ -694,13 +556,13 @@ mod tests {
             let err = api.call(request).expect_err(request);
             assert!(err.starts_with(expected), "{request}: {err}");
         }
-        assert_eq!(api.store.usage.requests, 11);
-        assert_eq!(api.store.usage.refused.len(), 11);
+        assert_eq!(api.api.usage.requests, 11);
+        assert_eq!(api.api.usage.refused.len(), 11);
 
-        api.store.outage = true;
+        api.api.outage = true;
         let err = api.call("GET /v1/invoices/{invoice}").expect_err("outage");
         assert!(err.starts_with("500"), "{err}");
-        assert_eq!(api.store.usage.refused.len(), 11, "an outage is no gap");
+        assert_eq!(api.api.usage.refused.len(), 11, "an outage is no gap");
     }
 
     #[test]

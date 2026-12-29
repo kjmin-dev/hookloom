@@ -2,6 +2,8 @@ mod api;
 mod chaos;
 mod ci_gate;
 mod outbound;
+mod payment_api;
+mod provider_api;
 mod replay;
 mod server_process;
 mod simulate;
@@ -25,8 +27,8 @@ use hyper_util::rt::TokioIo;
 use serde_json::json;
 use tokio::net::TcpListener;
 use webhook_testkit_core::simulate::{
-    ApiVersion, Override, PinnedId, ScenarioOptions, StripeOptions, build_scenario,
-    check_overrides, stripe_api_objects,
+    ApiVersion, OrderOptions, Override, PinnedId, ScenarioOptions, StripeOptions, api_objects,
+    build_scenario, check_overrides,
 };
 use webhook_testkit_core::{
     CaptureStore, CapturedDelivery, ChaosMode, Provider, TestkitError, build_chaos_schedule,
@@ -73,14 +75,17 @@ enum Command {
     ///
     /// Exits 0 when every delivery got a 2xx and 3 otherwise. `--list` shows the scenarios.
     Simulate {
-        /// stripe, paddle, github, standard_webhooks, clerk, linear, shopify or elevenlabs.
+        /// stripe, paddle, polar, tosspayments, portone, shopify, `shopify_events`, github,
+        /// `standard_webhooks`, clerk, linear or elevenlabs.
         #[arg(required_unless_present = "list")]
         provider: Option<String>,
         /// Scenario name, e.g. `subscription-lifecycle`.
         #[arg(required_unless_present_any = ["list", "fixture"], conflicts_with = "fixture")]
         scenario: Option<String>,
-        /// Send recorded Stripe events from this JSON file instead of a scenario: one event, an
-        /// array in delivery order, or the output of `stripe events list` or `webhook-testkit export`.
+        /// Send recorded events from this JSON file instead of a scenario: one event, an array in
+        /// delivery order, or the output of `webhook-testkit export` or of the provider's own tool
+        /// (`stripe events list`, `paddle simulation-run-events list`, `polar webhooks
+        /// list_webhook_deliveries`, `gh api …/hooks/HOOK/deliveries/DELIVERY`).
         #[arg(long, value_name = "FILE")]
         fixture: Option<PathBuf>,
         #[command(flatten)]
@@ -91,14 +96,19 @@ enum Command {
         /// Handler URL, e.g. `http://localhost:3000/webhooks/stripe`.
         #[arg(long, required_unless_present_any = ["list", "dry_run"])]
         target: Option<String>,
-        /// Dev signing secret the handler verifies with (`whsec_` base64 for clerk and
+        /// Dev signing secret the handler verifies with (`whsec_` base64 for clerk, portone and
         /// standard_webhooks).
         #[arg(long, env = "WEBHOOK_TESTKIT_SECRET", hide_env_values = true)]
         secret: Option<String>,
-        /// Run a stand-in for the Stripe API that knows the simulated objects while the chain is
-        /// delivered, for a handler that fetches them. Point your app's Stripe SDK at it.
-        #[arg(long, value_name = "ADDR", num_args = 0..=1, require_equals = true, default_missing_value = "127.0.0.1:12111", conflicts_with = "dry_run")]
-        stripe_api: Option<SocketAddr>,
+        /// Run a stand-in for the provider's API (stripe, tosspayments or portone) that knows the
+        /// simulated objects while the chain is delivered, for a handler that fetches them. Point
+        /// your app at it.
+        #[arg(long, alias = "stripe-api", value_name = "ADDR", num_args = 0..=1, require_equals = true, default_missing_value = "127.0.0.1:12111", conflicts_with = "dry_run")]
+        api: Option<SocketAddr>,
+        /// The order that a tosspayments or portone payment is for: your `orderId` or `paymentId`,
+        /// so that your handler finds it.
+        #[arg(long, value_name = "ID", conflicts_with = "fixture")]
+        order_id: Option<String>,
         /// Seed for the generated IDs.
         #[arg(long, default_value_t = 42)]
         seed: u64,
@@ -133,7 +143,8 @@ enum Command {
         /// Shell command that starts your server, e.g. `npm start`.
         #[arg(long, value_name = "COMMAND")]
         target: String,
-        /// stripe, paddle, github, `standard_webhooks`, clerk, linear, shopify or elevenlabs.
+        /// stripe, paddle, polar, tosspayments, portone, shopify, `shopify_events`, github,
+        /// `standard_webhooks`, clerk, linear or elevenlabs.
         #[arg(long)]
         provider: String,
         /// Webhook route. Defaults to `http://localhost:3000/webhooks/<provider>`.
@@ -143,20 +154,28 @@ enum Command {
         /// `--fixture`; see `simulate --list`.
         #[arg(long = "scenario", value_name = "NAME")]
         scenarios: Vec<String>,
-        /// JSON file of recorded Stripe events to fire as a chain (repeatable), in the formats
+        /// JSON file of recorded events to fire as a chain (repeatable), in the formats
         /// `simulate --fixture` reads. Each check sends them with new event and object IDs.
         #[arg(long = "fixture", value_name = "FILE")]
         fixtures: Vec<PathBuf>,
         #[command(flatten)]
         data: SimulatedDataArgs,
-        /// Run a stand-in for the Stripe API that knows the simulated objects, for a handler that
-        /// fetches them. Your server gets its address in `--stripe-api-env` and must pass it to the
-        /// Stripe SDK as the API base. Listens on a free loopback port unless ADDR is given.
-        #[arg(long, value_name = "ADDR", num_args = 0..=1, require_equals = true, default_missing_value = "127.0.0.1:0")]
-        stripe_api: Option<SocketAddr>,
-        /// Variable your server reads the address of the Stripe API from.
-        #[arg(long, value_name = "NAME", default_value = "STRIPE_API_BASE")]
-        stripe_api_env: String,
+        /// Run a stand-in for the provider's API (stripe, tosspayments or portone) that knows the
+        /// simulated objects, for a handler that fetches them. Your server gets its address in
+        /// `--api-env` and must use it as the API base. Listens on a free loopback port unless ADDR
+        /// is given.
+        #[arg(long, alias = "stripe-api", value_name = "ADDR", num_args = 0..=1, require_equals = true, default_missing_value = "127.0.0.1:0")]
+        api: Option<SocketAddr>,
+        /// Variable your server reads the address of that API from. Defaults to
+        /// `<PROVIDER>_API_BASE`, e.g. `STRIPE_API_BASE`.
+        #[arg(long, alias = "stripe-api-env", value_name = "NAME")]
+        api_env: Option<String>,
+        /// Shell command that creates what the events refer to, such as the orders being paid. It
+        /// runs before every check and reads what is about to be sent from its standard input: a
+        /// JSON array with `scenario`, `events` (`name` and `body`) and `objects` (what the API
+        /// returns) for each chain.
+        #[arg(long, value_name = "COMMAND")]
+        prepare: Option<String>,
         /// Signing secret. Defaults to the value your server already has in `--secret-env`, or a
         /// built-in test secret.
         #[arg(long, env = "WEBHOOK_TESTKIT_SECRET", hide_env_values = true)]
@@ -212,9 +231,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Print captured Stripe events as a JSON array for `--fixture`, in delivery order.
+    /// Print captured events of one provider as a JSON array for `--fixture`, in delivery order.
     ///
-    /// The bodies are what Stripe sent, customer data included: review them before committing.
+    /// The bodies are what the provider sent, customer data included: review them before
+    /// committing. Signatures are left out.
     Export {
         /// SQLite capture vault recorded by `listen` or `connect`.
         #[arg(long, default_value = "webhook-testkit.db")]
@@ -225,6 +245,10 @@ enum Command {
         /// Number of most recent captures to export when no `--delivery` is given.
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=500))]
         count: u32,
+        /// Export only this provider's events. Needed when the captures are from several, and for
+        /// portone, whose deliveries look like any Standard Webhooks sender's.
+        #[arg(long)]
+        provider: Option<String>,
     },
     /// Seed a SQLite capture vault with signed demo webhook deliveries.
     Seed { db: PathBuf },
@@ -357,6 +381,9 @@ struct SimulatedDataArgs {
     /// optional and may end in `*`; the value is JSON, or else text.
     #[arg(long = "set", value_name = "[EVENT:]PATH=VALUE")]
     overrides: Vec<Override>,
+    /// What the order of a tosspayments or portone payment costs, in won. Defaults to 15000.
+    #[arg(long, value_name = "WON", value_parser = clap::value_parser!(i64).range(100..))]
+    amount: Option<i64>,
 }
 
 impl SimulatedDataArgs {
@@ -369,6 +396,12 @@ impl SimulatedDataArgs {
 
     /// Refuses options that would silently do nothing.
     fn check(&self, provider: Provider, uses_scenarios: bool) -> Result<(), &'static str> {
+        if self.amount.is_some() {
+            check_order(provider)?;
+            if !uses_scenarios {
+                return Err("--amount shapes scenarios, but only a --fixture is sent; use --set");
+            }
+        }
         if self.api_version.is_none() && self.ids.is_empty() {
             Ok(())
         } else if provider != Provider::Stripe {
@@ -531,7 +564,8 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             scenario,
             fixture,
             data,
-            stripe_api,
+            api,
+            order_id,
             list,
             target,
             secret,
@@ -550,7 +584,10 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             let provider = parse_provider(&provider.unwrap_or_default())?;
             data.check(provider, fixture.is_none())?;
-            check_stripe_api(stripe_api, provider)?;
+            if order_id.is_some() {
+                check_order(provider)?;
+            }
+            provider_api::check(api, provider)?;
             let secret = secret.filter(|s| !s.is_empty()).ok_or(
                 "simulate signs every delivery: pass --secret or set WEBHOOK_TESTKIT_SECRET",
             )?;
@@ -566,17 +603,21 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     seed,
                     end_sec,
                     stripe: data.stripe(),
+                    order: OrderOptions {
+                        id: order_id,
+                        amount: data.amount,
+                    },
                     overrides: data.overrides.clone(),
                 };
                 let events = build_scenario(provider, &scenario, &options)?;
-                if stripe_api.is_some() {
-                    objects = stripe_api_objects(&scenario, &options)?;
+                if api.is_some() {
+                    objects = api_objects(provider, &scenario, &options)?;
                 }
                 (scenario, events)
             };
             check_overrides(&data.overrides, events.iter().map(|e| e.name.as_str()))?;
-            let chain = simulate::sign_chain(provider, &secret, &events)?;
             if dry_run {
+                let chain = simulate::sign_chain(provider, &secret, &events)?;
                 println!("{}", serde_json::to_string_pretty(&chain)?);
                 return Ok(ExitCode::SUCCESS);
             }
@@ -585,32 +626,40 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 .map(|path| CaptureStore::open(&path).map(|s| Arc::new(Mutex::new(s))))
                 .transpose()?;
             let client = outbound::build_client(ca.as_deref())?;
-            let api = match stripe_api {
+            let api_name = provider_api::display_name(provider);
+            let api = match api {
                 Some(listen) => {
-                    let api = stripe_api::StripeApi::start(listen).await.map_err(|err| {
-                        format!("cannot run the Stripe API stand-in at {listen}: {err}")
-                    })?;
+                    let api = provider_api::ProviderApi::start(provider, listen)
+                        .await
+                        .map_err(|err| {
+                            format!("cannot run the {api_name} API stand-in at {listen}: {err}")
+                        })?;
                     api.add_chain(objects, events.iter().map(|event| event.body.as_slice()));
-                    eprintln!("webhook-testkit: Stripe API stand-in at {}", api.base_url());
+                    eprintln!(
+                        "webhook-testkit: {api_name} API stand-in at {}",
+                        api.base_url()
+                    );
                     Some(api)
                 }
                 None => None,
             };
-            let deliveries = simulate::deliver_chain(
-                &client,
-                &target,
+            let delivery = simulate::Delivery {
+                client: &client,
+                target: &target,
                 provider,
-                &chain,
-                Duration::from_millis(delay_ms),
-                Duration::from_secs(timeout_sec.max(1)),
-                store.as_ref(),
-            )
-            .await;
+                secret: &secret,
+                // `--at` asks for bytes that can be reproduced, signature included.
+                sign_when_sent: at.is_none(),
+                delay: Duration::from_millis(delay_ms),
+                timeout: Duration::from_secs(timeout_sec.max(1)),
+                store: store.as_ref(),
+            };
+            let deliveries = simulate::deliver_chain(&delivery, &events).await?;
             for note in api
                 .iter()
                 .flat_map(|api| api.usage().notes().collect::<Vec<_>>())
             {
-                eprintln!("webhook-testkit: Stripe API: {note}");
+                eprintln!("webhook-testkit: {api_name} API: {note}");
             }
             let report = simulate::SimulateReport {
                 provider,
@@ -637,8 +686,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             scenarios,
             fixtures,
             data,
-            stripe_api,
-            stripe_api_env,
+            api,
+            api_env,
+            prepare,
             secret,
             mut secret_env,
             copies,
@@ -668,7 +718,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 secret_env.push(ci_gate::default_secret_env(provider));
             }
             data.check(provider, !scenarios.is_empty() || fixtures.is_empty())?;
-            check_stripe_api(stripe_api, provider)?;
+            provider_api::check(api, provider)?;
             if settle.is_some() && state.is_none() && assert.is_none() {
                 return Err("--settle is for --state and --assert; pass one of them".into());
             }
@@ -682,11 +732,13 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     .map(|path| simulate::read_fixture(path, provider))
                     .collect::<Result<_, _>>()?,
                 stripe: data.stripe(),
+                amount: data.amount,
                 overrides: data.overrides,
-                stripe_api: stripe_api.map(|listen| ci_gate::StripeApiConfig {
+                api: api.map(|listen| ci_gate::ApiConfig {
                     listen,
-                    env: stripe_api_env,
+                    env: api_env.unwrap_or_else(|| provider_api::default_env(provider)),
                 }),
+                prepare,
                 secret: ci_gate::SecretSource::resolve(secret, &secret_env, |name| {
                     std::env::var(name).ok()
                 }),
@@ -723,11 +775,15 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             db,
             deliveries,
             count,
+            provider,
         } => {
-            let events = simulate::export_events(&select_captures(&db, &deliveries, count)?)?;
+            let provider = provider.as_deref().map(parse_provider).transpose()?;
+            let captures = select_captures(&db, &deliveries, count)?;
+            let (provider, events) = simulate::export_events(&captures, provider)?;
             eprintln!(
-                "webhook-testkit: exported {} Stripe event(s); they hold the customer data Stripe sent, so review them before committing",
-                events.len()
+                "webhook-testkit: exported {} {} event(s); they hold the customer data they were sent with, so review them before committing",
+                events.len(),
+                provider.as_str()
             );
             println!("{}", serde_json::to_string_pretty(&events)?);
         }
@@ -846,11 +902,12 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn check_stripe_api(listen: Option<SocketAddr>, provider: Provider) -> Result<(), &'static str> {
-    if listen.is_some() && provider != Provider::Stripe {
-        return Err("--stripe-api applies to Stripe only");
+fn check_order(provider: Provider) -> Result<(), &'static str> {
+    if matches!(provider, Provider::TossPayments | Provider::PortOne) {
+        Ok(())
+    } else {
+        Err("--order-id and --amount apply to tosspayments and portone only")
     }
-    Ok(())
 }
 
 /// The captures named by `deliveries`, or else the `count` most recent ones, oldest first.

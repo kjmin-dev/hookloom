@@ -26,7 +26,7 @@ const DEV_SECRET: &str = "dev_secret_for_simulate";
 
 fn secret_for(provider: Provider) -> &'static str {
     match provider {
-        Provider::StandardWebhooks | Provider::Clerk => SVIX_SECRET,
+        Provider::StandardWebhooks | Provider::Clerk | Provider::PortOne => SVIX_SECRET,
         _ => DEV_SECRET,
     }
 }
@@ -50,7 +50,8 @@ fn reply(status: StatusCode, body: String) -> Response<Full<Bytes>> {
     response
 }
 
-/// `/hooks/<provider>` verifies with that provider's scheme and a 60 s window; `/dedupe` answers
+/// `/hooks/<provider>` verifies with that provider's scheme and a 60 s window, `/strict/<provider>`
+/// with the 5 s of Paddle's SDKs; `/dedupe` answers
 /// with the event's own ID (idempotent); `/counter` answers with a fresh number per delivery.
 async fn handle(receiver: Arc<Receiver>, req: Request<Incoming>) -> Response<Full<Bytes>> {
     let path = req.uri().path().to_owned();
@@ -65,7 +66,11 @@ async fn handle(receiver: Arc<Receiver>, req: Request<Incoming>) -> Response<Ful
         .await
         .map_or_default(|c| c.to_bytes().to_vec());
 
-    if let Some(name) = path.strip_prefix("/hooks/") {
+    let tolerance_sec = if path.starts_with("/strict/") { 5 } else { 60 };
+    if let Some(name) = path
+        .strip_prefix("/hooks/")
+        .or_else(|| path.strip_prefix("/strict/"))
+    {
         let Some(provider) = Provider::parse(name) else {
             return reply(StatusCode::NOT_FOUND, "unknown provider".to_owned());
         };
@@ -75,7 +80,7 @@ async fn handle(receiver: Arc<Receiver>, req: Request<Incoming>) -> Response<Ful
             &headers,
             &raw,
             now_sec(),
-            60,
+            tolerance_sec,
         ) {
             Ok(()) => {
                 receiver
@@ -87,6 +92,35 @@ async fn handle(receiver: Arc<Receiver>, req: Request<Incoming>) -> Response<Ful
             }
             Err(err) => reply(StatusCode::UNAUTHORIZED, err.to_string()),
         };
+    }
+    // Looks the payment up as Toss Payments and PortOne tell their merchants to, and answers with
+    // what it found.
+    if let Some(port) = path.strip_prefix("/payments/") {
+        let data = &serde_json::from_slice::<Value>(&raw).expect("json")["data"];
+        let (path, auth) = if let Some(id) = data["paymentId"].as_str() {
+            (format!("/payments/{id}"), "PortOne secret".to_owned())
+        } else {
+            let id = data["orderId"].as_str().unwrap_or_default();
+            // `test_sk_x:`
+            (
+                format!("/v1/payments/orders/{id}"),
+                "Basic dGVzdF9za194Og==".to_owned(),
+            )
+        };
+        let request = Request::get(format!("http://127.0.0.1:{port}{path}"))
+            .header("authorization", auth)
+            .body(Full::<Bytes>::default())
+            .expect("request");
+        let client = Client::builder(TokioExecutor::new()).build_http();
+        let response = client.request(request).await.expect("API");
+        let status = response.status();
+        let found = response.into_body().collect().await.expect("body");
+        receiver
+            .verified
+            .lock()
+            .expect("verified")
+            .push((Provider::PortOne, found.to_bytes().to_vec()));
+        return reply(status, String::new());
     }
     // Fetches the event's object from the Stripe API on this port, as an SDK would.
     if let Some(port) = path.strip_prefix("/fetch/") {
@@ -401,6 +435,150 @@ async fn stripe_events_take_the_users_api_version_ids_and_fields() {
     assert!(paddle.stderr.contains("Stripe only"), "{}", paddle.stderr);
 }
 
+/// Paddle's SDKs reject a signature that is more than 5 s old, and this chain spans 11 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_are_signed_when_they_are_sent() {
+    let (addr, receiver) = spawn_receiver().await;
+    let target = format!("http://{addr}/strict/paddle");
+    let send = |extra: &[&str]| {
+        run_cli(strings(
+            &[
+                &[
+                    "simulate",
+                    "paddle",
+                    "subscription-lifecycle",
+                    "--secret",
+                    DEV_SECRET,
+                    "--target",
+                    &target,
+                ],
+                extra,
+            ]
+            .concat(),
+        ))
+    };
+    let run = send(&[]).await;
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let bodies = std::mem::take(&mut *receiver.verified.lock().expect("verified"));
+    assert_eq!(bodies.len(), 12);
+    // The events themselves are still dated one after the other.
+    let dates: std::collections::BTreeSet<String> = bodies
+        .iter()
+        .map(|(_, body)| {
+            let event: Value = serde_json::from_slice(body).expect("json");
+            event["occurred_at"].as_str().expect("date").to_owned()
+        })
+        .collect();
+    assert_eq!(dates.len(), 12);
+
+    // `--at` asks for the same signatures every time, so the first ones are too old here.
+    let at = send(&["--at", &now_sec().to_string()]).await;
+    assert_eq!(at.code, 3, "{}", at.stderr);
+}
+
+/// GitHub and Shopify name the event in a header, and nothing in a PortOne delivery says whose it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_of_any_provider_replay_from_an_exported_fixture() {
+    let (addr, receiver) = spawn_receiver().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vault = dir.path().join("vault.db").display().to_string();
+    let taken = || std::mem::take(&mut *receiver.verified.lock().expect("verified"));
+    let mut sent = BTreeMap::new();
+    for (provider, scenario) in [
+        (Provider::Github, "pull-request-lifecycle"),
+        (Provider::Shopify, "order-lifecycle"),
+        (Provider::TossPayments, "virtual-account"),
+        (Provider::Polar, "order-refund"),
+    ] {
+        let name = provider.as_str();
+        let target = format!("http://{addr}/hooks/{name}");
+        let secret = secret_for(provider);
+        let run = run_cli(strings(&[
+            "simulate", name, scenario, "--secret", secret, "--target", &target, "--db", &vault,
+        ]))
+        .await;
+        assert_eq!(run.code, 0, "{name}: {}", run.stderr);
+        sent.insert(name, taken());
+    }
+
+    let mixed = run_cli(strings(&["export", "--db", &vault])).await;
+    assert_eq!(mixed.code, 1);
+    assert!(mixed.stderr.contains("--provider"), "{}", mixed.stderr);
+
+    for (name, original) in sent {
+        let export = run_cli(strings(&["export", "--db", &vault, "--provider", name])).await;
+        assert_eq!(export.code, 0, "{name}: {}", export.stderr);
+        let text = export.stdout.to_string();
+        assert!(!text.contains("signature"), "{name}: {text}");
+        let fixture = dir.path().join(format!("{name}.json"));
+        std::fs::write(&fixture, text).expect("write fixture");
+        let target = format!("http://{addr}/hooks/{name}");
+        let provider = Provider::parse(name).expect("provider");
+        let replayed = run_cli(strings(&[
+            "simulate",
+            name,
+            "--fixture",
+            &fixture.display().to_string(),
+            "--secret",
+            secret_for(provider),
+            "--target",
+            &target,
+        ]))
+        .await;
+        assert_eq!(replayed.code, 0, "{name}: {}", replayed.stderr);
+        assert_eq!(taken(), original, "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_is_looked_up_under_the_users_order_id() {
+    let (addr, receiver) = spawn_receiver().await;
+    for (provider, port, status) in [
+        (Provider::TossPayments, 20_000, "DONE"),
+        (Provider::PortOne, 21_000, "PAID"),
+    ] {
+        let name = provider.as_str();
+        let port = port + std::process::id() % 1_000;
+        let run = run_cli(strings(&[
+            "simulate",
+            name,
+            "card-payment",
+            "--secret",
+            secret_for(provider),
+            "--target",
+            &format!("http://{addr}/payments/{port}"),
+            &format!("--api=127.0.0.1:{port}"),
+            "--order-id",
+            "order-2026-0001",
+            "--amount",
+            "42000",
+        ]))
+        .await;
+        assert_eq!(run.code, 0, "{name}: {}", run.stderr);
+        for (_, found) in std::mem::take(&mut *receiver.verified.lock().expect("found")) {
+            let found: Value = serde_json::from_slice(&found).expect("json");
+            assert_eq!(found["status"], status, "{name}");
+            let amount = found
+                .pointer("/amount/total")
+                .unwrap_or(&found["totalAmount"]);
+            assert_eq!(*amount, 42_000, "{name}");
+        }
+    }
+    let paddle = run_cli(strings(&[
+        "simulate",
+        "paddle",
+        "subscription-lifecycle",
+        "--dry-run",
+        "--secret",
+        DEV_SECRET,
+        "--amount",
+        "1000",
+    ]))
+    .await;
+    assert_eq!(paddle.code, 1);
+    assert!(paddle.stderr.contains("portone only"), "{}", paddle.stderr);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn captured_events_replay_from_an_exported_fixture() {
     let (addr, receiver) = spawn_receiver().await;
@@ -468,5 +646,9 @@ async fn a_handler_can_fetch_the_simulated_objects() {
 
     let paddle = run("paddle", "subscription-lifecycle", &api).await;
     assert_eq!(paddle.code, 1);
-    assert!(paddle.stderr.contains("Stripe only"), "{}", paddle.stderr);
+    assert!(
+        paddle.stderr.contains("only the APIs of stripe"),
+        "{}",
+        paddle.stderr
+    );
 }

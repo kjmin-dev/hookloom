@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use http::Uri;
 use serde::Serialize;
-use webhook_testkit_core::simulate::{Fixture, SCENARIOS, SimulatedEvent};
+use webhook_testkit_core::simulate::{self, Fixture, SCENARIOS, SimulatedEvent};
 use webhook_testkit_core::{
     CaptureStore, CapturedDelivery, Provider, TestkitError, new_delivery_id,
 };
@@ -61,33 +61,55 @@ pub fn read_fixture(
     path: &Path,
     provider: Provider,
 ) -> Result<Fixture, Box<dyn std::error::Error>> {
-    if provider != Provider::Stripe {
-        return Err(
-            "--fixture reads Stripe events; the other providers have scenarios only".into(),
-        );
-    }
     let json = std::fs::read(path)
         .map_err(|err| format!("cannot read fixture {}: {err}", path.display()))?;
     let name = path
         .file_stem()
         .map_or_else(|| "fixture".into(), std::ffi::OsStr::to_string_lossy);
-    Ok(Fixture::parse(&name, &json)?)
+    Ok(Fixture::parse(provider, &name, &json)?)
 }
 
-/// The bodies of captured Stripe events, for `webhook-testkit export`.
-pub fn export_events(captures: &[CapturedDelivery]) -> Result<Vec<serde_json::Value>, String> {
+/// The captured events of one provider, for `webhook-testkit export`. `provider` is only needed
+/// when the captures do not tell: when there are several, or when a sender without headers of its
+/// own (PortOne, or Polar before it is recognized) was captured as `standard_webhooks`.
+pub fn export_events(
+    captures: &[CapturedDelivery],
+    provider: Option<Provider>,
+) -> Result<(Provider, Vec<serde_json::Value>), String> {
+    let mut found: Vec<Provider> = captures.iter().filter_map(|c| c.provider).collect();
+    found.sort_unstable();
+    found.dedup();
+    let provider = match (provider, &found[..]) {
+        (Some(provider), _) => provider,
+        (None, [only]) => *only,
+        (None, []) => return Err("none of the selected captures has a known provider".to_owned()),
+        (None, several) => {
+            let names: Vec<&str> = several.iter().map(|p| p.as_str()).collect();
+            return Err(format!(
+                "the selected captures are from {}; choose one with --provider",
+                names.join(", ")
+            ));
+        }
+    };
+    let is_wanted = |captured: Option<Provider>| {
+        captured == Some(provider)
+            || (captured == Some(Provider::StandardWebhooks) && provider.is_standard_webhooks())
+    };
     let events = captures
         .iter()
-        .filter(|capture| capture.provider == Some(Provider::Stripe))
+        .filter(|capture| is_wanted(capture.provider))
         .map(|capture| {
-            serde_json::from_slice(&capture.raw_body)
-                .map_err(|err| format!("capture {} is not JSON: {err}", capture.delivery_id))
+            simulate::export(provider, capture)
+                .ok_or_else(|| format!("capture {} is not JSON", capture.delivery_id))
         })
         .collect::<Result<Vec<_>, _>>()?;
     if events.is_empty() {
-        return Err("none of the selected captures is a Stripe event".to_owned());
+        return Err(format!(
+            "none of the selected captures is from {}",
+            provider.as_str()
+        ));
     }
-    Ok(events)
+    Ok((provider, events))
 }
 
 /// Signs every event of the chain over its exact body.
@@ -111,32 +133,48 @@ pub fn sign_chain(
         .collect()
 }
 
-/// Delivers the signed chain in order, waiting for each response (and `delay`) before the next.
-/// With `store`, each delivery is recorded as a verified capture so `chaos run` can replay it.
+/// How a chain is sent.
+pub struct Delivery<'a> {
+    pub client: &'a HttpClient,
+    pub target: &'a Uri,
+    pub provider: Provider,
+    pub secret: &'a str,
+    /// Sign each event for the moment it is sent, as the provider does, and not for its own date.
+    pub sign_when_sent: bool,
+    pub delay: Duration,
+    pub timeout: Duration,
+    /// Records each delivery as a verified capture, so that `chaos run` can replay it.
+    pub store: Option<&'a Arc<Mutex<CaptureStore>>>,
+}
+
+/// Delivers the events in order, waiting for each response (and the delay) before the next.
 pub async fn deliver_chain(
-    client: &HttpClient,
-    target: &Uri,
-    provider: Provider,
-    chain: &[SignedDelivery],
-    delay: Duration,
-    timeout: Duration,
-    store: Option<&Arc<Mutex<CaptureStore>>>,
-) -> Vec<SentDelivery> {
-    let mut sent = Vec::with_capacity(chain.len());
-    for (i, delivery) in chain.iter().enumerate() {
+    how: &Delivery<'_>,
+    events: &[SimulatedEvent],
+) -> Result<Vec<SentDelivery>, TestkitError> {
+    let Delivery {
+        client,
+        target,
+        provider,
+        secret,
+        sign_when_sent,
+        delay,
+        timeout,
+        store,
+    } = *how;
+    let mut sent = Vec::with_capacity(events.len());
+    for (i, event) in events.iter().enumerate() {
         if i > 0 && !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
         let received_at_ms = unix_now_ms();
-        let exchange = outbound::send(
-            client,
-            target,
-            "POST",
-            &delivery.headers,
-            delivery.body.as_bytes().to_vec(),
-            timeout,
-        )
-        .await;
+        let (headers, body) = if sign_when_sent {
+            event.signed_at(provider, secret, received_at_ms / 1_000)?
+        } else {
+            (event.signed_headers(provider, secret)?, event.body.clone())
+        };
+        let exchange =
+            outbound::send(client, target, "POST", &headers, body.clone(), timeout).await;
         if let Some(store) = store {
             let record = CapturedDelivery {
                 delivery_id: new_delivery_id(received_at_ms),
@@ -147,8 +185,8 @@ pub async fn deliver_chain(
                 path: target.path_and_query().map(ToString::to_string),
                 target_status: Some(exchange.status_code),
                 target_duration_ms: Some(exchange.duration_ms),
-                headers: delivery.headers.clone(),
-                raw_body: delivery.body.as_bytes().to_vec(),
+                headers,
+                raw_body: body,
             };
             let result = store
                 .lock()
@@ -161,8 +199,8 @@ pub async fn deliver_chain(
         let preview =
             String::from_utf8_lossy(&exchange.body[..exchange.body.len().min(160)]).into_owned();
         sent.push(SentDelivery {
-            index: delivery.index,
-            name: delivery.name.clone(),
+            index: i,
+            name: event.name.clone(),
             url: target.to_string(),
             status_code: exchange.status_code,
             duration_us: exchange.duration_us,
@@ -170,7 +208,7 @@ pub async fn deliver_chain(
             error: exchange.error,
         });
     }
-    sent
+    Ok(sent)
 }
 
 /// `webhook-testkit simulate --list`.
@@ -179,7 +217,7 @@ pub fn render_catalog() -> String {
     for info in SCENARIOS {
         let _ = writeln!(
             out,
-            "{:<18} {:<24} {}",
+            "{:<18} {:<26} {}",
             info.provider.as_str(),
             info.name,
             info.description

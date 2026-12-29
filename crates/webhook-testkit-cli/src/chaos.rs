@@ -13,7 +13,7 @@ use tokio::sync::Barrier;
 use tokio::time::Instant;
 use webhook_testkit_core::{
     CapturedDelivery, ChaosMode, Provider, ScheduledDelivery, SignedTimestamp, TestkitError,
-    build_chaos_schedule, hex_encode, prepare_replay,
+    build_chaos_schedule, hex_encode, new_delivery_id, prepare_replay,
 };
 
 use crate::outbound::{self, HttpClient};
@@ -175,7 +175,9 @@ pub fn resolve_target(target: &Uri, recorded_path: Option<&str>) -> Uri {
 /// Builds one replay: the captured headers and bytes, re-signed with a fresh (or rewound)
 /// timestamp when a secret is configured and the provider is known. A Standard Webhooks / Svix
 /// message ID is kept so duplicates stay recognizable to the target's dedupe logic; for Linear,
-/// whose timestamp is signed inside the body, only that number is rewritten.
+/// whose timestamp is signed inside the body, only that number is rewritten. A Toss Payments
+/// transmission ID is new every time: Toss Payments issues one per attempt, so a handler that
+/// dedupes on it does its work again for every retry.
 pub fn replay_request(
     source: &CapturedDelivery,
     secret: Option<&str>,
@@ -189,12 +191,18 @@ pub fn replay_request(
     let (Some(secret), Some(provider)) = (secret, source.provider) else {
         return Ok((headers, source.raw_body.clone()));
     };
-    let svix_like = matches!(provider, Provider::StandardWebhooks | Provider::Clerk);
+    let svix_like = provider.is_standard_webhooks();
     let msg_id = ["svix-id", "webhook-id"]
         .iter()
         .filter(|_| svix_like)
         .find_map(|name| headers.get(*name).cloned())
-        .unwrap_or_else(|| source.delivery_id.clone());
+        .unwrap_or_else(|| {
+            if provider == Provider::TossPayments {
+                new_transmission_id()
+            } else {
+                source.delivery_id.clone()
+            }
+        });
     let stale: &[&str] = if svix_like {
         &[
             "svix-id",
@@ -217,6 +225,15 @@ pub fn replay_request(
         })?;
     headers.extend(signed);
     Ok((headers, body))
+}
+
+/// `whtrans_` and 26 characters that no other transmission of this or an earlier run has.
+fn new_transmission_id() -> String {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    let digest = hex_encode(&Sha256::digest(new_delivery_id(now_ms).as_bytes()));
+    format!("whtrans_{}", &digest[..26])
 }
 
 fn prepare(
@@ -734,6 +751,30 @@ mod tests {
         let (headers, _) = replay_request(&sw, Some(secret), now - 900).expect("sign");
         assert_eq!(headers["webhook-id"], "msg_keep");
         assert_eq!(headers["webhook-timestamp"], (now - 900).to_string());
+    }
+
+    #[test]
+    fn toss_payments_copies_differ_in_their_transmission_id_only() {
+        const ID: &str = "tosspayments-webhook-transmission-id";
+        const RETRIES: &str = "tosspayments-webhook-transmission-retried-count";
+        let source = capture(
+            "del_toss",
+            Provider::TossPayments,
+            &[(ID, "whtrans_captured"), (RETRIES, "0")],
+        );
+        let now = 1_764_590_000;
+        let copy = || {
+            let (mut headers, body) = replay_request(&source, Some("key"), now).expect("sign");
+            verify_webhook(Provider::TossPayments, "key", &headers, &body, now, 300)
+                .expect("valid");
+            let id = headers.remove(ID).expect("an ID");
+            assert!(id.starts_with("whtrans_") && id != "whtrans_captured");
+            (id, headers)
+        };
+        let (first, second) = (copy(), copy());
+        assert_ne!(first.0, second.0);
+        assert_eq!(first.1, second.1);
+        assert_eq!(first.1[RETRIES], "0");
     }
 
     #[test]

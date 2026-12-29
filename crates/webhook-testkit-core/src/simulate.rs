@@ -5,18 +5,25 @@
 //! Output is deterministic for a given provider, scenario and [`ScenarioOptions`].
 
 mod fixture;
+mod github;
 mod overrides;
+mod paddle;
+mod polar;
+mod portone;
+mod shopify;
 mod stripe;
+mod toss;
 
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-pub use fixture::Fixture;
+pub use fixture::{Fixture, event_name, export};
 pub use overrides::{Override, check_overrides};
-pub use stripe::{ApiObject, ApiVersion, ObjectKind, PinnedId, StripeOptions};
+pub use stripe::{ApiVersion, ObjectKind, PinnedId, StripeOptions};
 
-use crate::{Provider, TestkitError, sign_webhook};
+use crate::time::{iso8601, iso8601_ms};
+use crate::{Provider, TestkitError, prepare_replay, sign_webhook};
 
 /// One scenario a provider supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +47,27 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
     ScenarioInfo {
         provider: Provider::Paddle,
         name: "subscription-lifecycle",
-        description: "customer -> transaction created/paid/completed -> subscription created/activated",
+        description: "checkout: transaction created/ready/paid/completed, customer, address, subscription created/activated",
+    },
+    ScenarioInfo {
+        provider: Provider::Paddle,
+        name: "subscription-renewal",
+        description: "subscription updated -> transaction created/billed/paid/completed",
+    },
+    ScenarioInfo {
+        provider: Provider::Paddle,
+        name: "payment-failure",
+        description: "renewal fails: transaction past_due -> subscription past_due -> canceled",
+    },
+    ScenarioInfo {
+        provider: Provider::Paddle,
+        name: "subscription-pause-resume",
+        description: "subscription paused -> resumed -> transaction billed/paid/completed",
+    },
+    ScenarioInfo {
+        provider: Provider::Paddle,
+        name: "subscription-cancellation",
+        description: "subscription updated -> canceled",
     },
     ScenarioInfo {
         provider: Provider::Github,
@@ -68,6 +95,11 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         description: "orders/create -> orders/paid -> fulfillments/create -> orders/fulfilled",
     },
     ScenarioInfo {
+        provider: Provider::ShopifyEvents,
+        name: "product-changes",
+        description: "Product create -> update (price) -> update (title) -> delete",
+    },
+    ScenarioInfo {
         provider: Provider::ElevenLabs,
         name: "post-call",
         description: "post_call_transcription -> post_call_audio for one agent conversation",
@@ -76,6 +108,81 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         provider: Provider::ElevenLabs,
         name: "call-failure",
         description: "call_initiation_failure for an outbound call that was not answered",
+    },
+    ScenarioInfo {
+        provider: Provider::Polar,
+        name: "subscription-lifecycle",
+        description: "checkout -> customer -> subscription created/active -> order created/paid -> customer.state_changed",
+    },
+    ScenarioInfo {
+        provider: Provider::Polar,
+        name: "subscription-renewal",
+        description: "subscription cycled -> order created/paid",
+    },
+    ScenarioInfo {
+        provider: Provider::Polar,
+        name: "payment-failure",
+        description: "renewal fails: subscription past_due -> canceled -> revoked",
+    },
+    ScenarioInfo {
+        provider: Provider::Polar,
+        name: "subscription-cancellation",
+        description: "subscription canceled at the end of the period -> revoked",
+    },
+    ScenarioInfo {
+        provider: Provider::Polar,
+        name: "order-refund",
+        description: "one-time order created/paid -> refund.created -> order.refunded",
+    },
+    ScenarioInfo {
+        provider: Provider::PortOne,
+        name: "card-payment",
+        description: "Transaction Ready -> Paid",
+    },
+    ScenarioInfo {
+        provider: Provider::PortOne,
+        name: "payment-cancellation",
+        description: "Transaction Ready -> Paid -> PartialCancelled -> Cancelled",
+    },
+    ScenarioInfo {
+        provider: Provider::PortOne,
+        name: "virtual-account",
+        description: "Transaction Ready -> VirtualAccountIssued -> Paid",
+    },
+    ScenarioInfo {
+        provider: Provider::PortOne,
+        name: "payment-failure",
+        description: "Transaction Ready -> Failed",
+    },
+    ScenarioInfo {
+        provider: Provider::PortOne,
+        name: "billing-key",
+        description: "BillingKey Issued -> Deleted",
+    },
+    ScenarioInfo {
+        provider: Provider::TossPayments,
+        name: "card-payment",
+        description: "PAYMENT_STATUS_CHANGED: DONE",
+    },
+    ScenarioInfo {
+        provider: Provider::TossPayments,
+        name: "payment-cancellation",
+        description: "PAYMENT_STATUS_CHANGED: DONE -> PARTIAL_CANCELED -> CANCELED",
+    },
+    ScenarioInfo {
+        provider: Provider::TossPayments,
+        name: "virtual-account",
+        description: "WAITING_FOR_DEPOSIT -> DONE, each as PAYMENT_STATUS_CHANGED and DEPOSIT_CALLBACK",
+    },
+    ScenarioInfo {
+        provider: Provider::TossPayments,
+        name: "payment-failure",
+        description: "PAYMENT_STATUS_CHANGED: ABORTED",
+    },
+    ScenarioInfo {
+        provider: Provider::TossPayments,
+        name: "payout",
+        description: "seller.changed -> payout.changed (COMPLETED)",
     },
 ];
 
@@ -115,6 +222,20 @@ impl SimulatedEvent {
         )?);
         Ok(headers)
     }
+
+    /// The headers and body of this event when it is sent at `now_sec`, rather than when it was
+    /// dated. Some verifiers allow little time in between: Paddle's SDKs five seconds.
+    pub fn signed_at(
+        &self,
+        provider: Provider,
+        secret: &str,
+        now_sec: i64,
+    ) -> Result<(BTreeMap<String, String>, Vec<u8>), TestkitError> {
+        let (signed, body) = prepare_replay(provider, secret, &self.body, now_sec, &self.msg_id)?;
+        let mut headers = self.headers.clone();
+        headers.extend(signed);
+        Ok((headers, body))
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -146,8 +267,43 @@ pub struct ScenarioOptions {
     pub end_sec: i64,
     /// Used by Stripe chains only.
     pub stripe: StripeOptions,
+    /// Used by Toss Payments and PortOne chains only.
+    pub order: OrderOptions,
     /// Applied to every event they match before it is signed.
     pub overrides: Vec<Override>,
+}
+
+/// The order that a chain of a payment gateway is about. Unlike a Stripe customer or price, it is
+/// the merchant's own, and a handler looks it up.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrderOptions {
+    /// Toss Payments' `orderId` or PortOne's `paymentId`, both chosen by the merchant.
+    pub id: Option<String>,
+    /// What the order costs, in won.
+    pub amount: Option<i64>,
+}
+
+/// An object as a provider's API returns it, and the fields it has only when they are expanded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiObject {
+    pub value: Value,
+    pub expandable: Map<String, Value>,
+}
+
+impl ApiObject {
+    fn new(value: Value, expandable: Value) -> Self {
+        Self {
+            value,
+            expandable: match expandable {
+                Value::Object(map) => map,
+                _ => Map::new(),
+            },
+        }
+    }
+
+    fn plain(value: Value) -> Self {
+        Self::new(value, Value::Null)
+    }
 }
 
 /// Builds the chain. Events are dated one second apart, the last at `end_sec`, so a chain sent
@@ -161,6 +317,7 @@ pub fn build_scenario(
         seed,
         end_sec,
         stripe: stripe_options,
+        order,
         overrides,
     } = options;
     let mut ids = Ids::for_scenario(provider, scenario, *seed);
@@ -171,14 +328,50 @@ pub fn build_scenario(
         (Provider::Stripe, "payment-failure") => {
             stripe::payment_failure(&mut ids, stripe_options, *end_sec)
         }
-        (Provider::Paddle, "subscription-lifecycle") => paddle_subscription(&mut ids),
-        (Provider::Github, "pull-request-lifecycle") => github_pull_request(&mut ids),
+        (Provider::Paddle, "subscription-lifecycle") => {
+            paddle::subscription_lifecycle(&mut ids, *end_sec)
+        }
+        (Provider::Paddle, "subscription-renewal") => {
+            paddle::subscription_renewal(&mut ids, *end_sec)
+        }
+        (Provider::Paddle, "payment-failure") => paddle::payment_failure(&mut ids, *end_sec),
+        (Provider::Paddle, "subscription-pause-resume") => {
+            paddle::subscription_pause_resume(&mut ids, *end_sec)
+        }
+        (Provider::Paddle, "subscription-cancellation") => {
+            paddle::subscription_cancellation(&mut ids, *end_sec)
+        }
+        (Provider::Polar, "subscription-lifecycle") => {
+            polar::subscription_lifecycle(&mut ids, *end_sec)
+        }
+        (Provider::Polar, "subscription-renewal") => {
+            polar::subscription_renewal(&mut ids, *end_sec)
+        }
+        (Provider::Polar, "payment-failure") => polar::payment_failure(&mut ids, *end_sec),
+        (Provider::Polar, "subscription-cancellation") => {
+            polar::subscription_cancellation(&mut ids, *end_sec)
+        }
+        (Provider::Polar, "order-refund") => polar::order_refund(&mut ids, *end_sec),
+        (Provider::Github, "pull-request-lifecycle") => {
+            github::pull_request_lifecycle(&mut ids, *end_sec)
+        }
         (Provider::StandardWebhooks, "subscription-lifecycle") => standard_subscription(&mut ids),
         (Provider::Clerk, "user-lifecycle") => clerk_user(&mut ids),
         (Provider::Linear, "issue-lifecycle") => linear_issue(&mut ids),
-        (Provider::Shopify, "order-lifecycle") => shopify_order(&mut ids),
+        (Provider::Shopify, "order-lifecycle") => shopify::order_lifecycle(&mut ids, *end_sec),
+        (Provider::ShopifyEvents, "product-changes") => shopify::product_events(&mut ids),
         (Provider::ElevenLabs, "post-call") => elevenlabs_post_call(&mut ids),
         (Provider::ElevenLabs, "call-failure") => elevenlabs_call_failure(&mut ids),
+        (Provider::TossPayments, _) => {
+            toss::chain(&mut ids, scenario, order, *end_sec)
+                .ok_or_else(|| unknown_scenario(provider, scenario))?
+                .0
+        }
+        (Provider::PortOne, _) => {
+            portone::chain(&mut ids, scenario, order, *end_sec)
+                .ok_or_else(|| unknown_scenario(provider, scenario))?
+                .0
+        }
         _ => return Err(unknown_scenario(provider, scenario)),
     };
 
@@ -201,15 +394,36 @@ pub fn build_scenario(
         .collect()
 }
 
-/// What the Stripe API returns about the chain [`build_scenario`] makes from the same arguments.
+/// Whether [`api_objects`] knows what the provider's API returns, because its documentation or its
+/// samples tell handlers to ask.
+pub const fn has_api(provider: Provider) -> bool {
+    matches!(
+        provider,
+        Provider::Stripe | Provider::TossPayments | Provider::PortOne
+    )
+}
+
+/// What the provider's API returns about the chain [`build_scenario`] makes from the same
+/// arguments, once all its events have happened. Empty for providers without [`has_api`].
 /// Overrides are not applied: an object that an event carries is the event's to describe.
-pub fn stripe_api_objects(
+pub fn api_objects(
+    provider: Provider,
     scenario: &str,
     options: &ScenarioOptions,
 ) -> Result<Vec<ApiObject>, SimulateError> {
-    let mut ids = Ids::for_scenario(Provider::Stripe, scenario, options.seed);
-    stripe::api_objects(&mut ids, scenario, &options.stripe, options.end_sec)
-        .ok_or_else(|| unknown_scenario(Provider::Stripe, scenario))
+    let mut ids = Ids::for_scenario(provider, scenario, options.seed);
+    let end_sec = options.end_sec;
+    match provider {
+        Provider::Stripe => stripe::api_objects(&mut ids, scenario, &options.stripe, end_sec),
+        Provider::TossPayments => {
+            toss::chain(&mut ids, scenario, &options.order, end_sec).map(|(_, objects)| objects)
+        }
+        Provider::PortOne => {
+            portone::chain(&mut ids, scenario, &options.order, end_sec).map(|(_, objects)| objects)
+        }
+        _ => Some(Vec::new()),
+    }
+    .ok_or_else(|| unknown_scenario(provider, scenario))
 }
 
 fn unknown_scenario(provider: Provider, scenario: &str) -> SimulateError {
@@ -258,223 +472,6 @@ fn headers(pairs: &[(&str, String)]) -> BTreeMap<String, String> {
 
 fn compact(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).unwrap_or_default()
-}
-
-fn iso8601(ts: i64) -> String {
-    // Civil-from-days (Howard Hinnant), UTC.
-    let days = ts.div_euclid(86_400);
-    let secs = ts.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        secs / 3_600,
-        secs % 3_600 / 60,
-        secs % 60
-    )
-}
-
-fn iso8601_ms(ts: i64) -> String {
-    iso8601(ts).replace('Z', ".000Z")
-}
-
-// ---------------------------------------------------------------- Paddle
-
-fn paddle_envelope(
-    ids: &mut Ids,
-    ts: i64,
-    kind: &str,
-    data: Value,
-) -> (BTreeMap<String, String>, Vec<u8>) {
-    let mut event = json!({
-        "event_id": ids.paddle_id("evt_"),
-        "event_type": kind,
-        "occurred_at": iso8601(ts).replace('Z', ".000000Z"),
-        "notification_id": ids.paddle_id("ntf_"),
-        "data": null,
-    });
-    event["data"] = data;
-    (
-        headers(&[("content-type", "application/json".to_owned())]),
-        compact(&event),
-    )
-}
-
-fn paddle_subscription(ids: &mut Ids) -> Vec<Spec> {
-    let customer = ids.paddle_id("ctm_");
-    let transaction = ids.paddle_id("txn_");
-    let subscription = ids.paddle_id("sub_");
-    let price = ids.paddle_id("pri_");
-    let product = ids.paddle_id("pro_");
-    let item = json!({
-        "price": { "id": price, "product_id": product, "unit_price": { "amount": "2900", "currency_code": "USD" },
-                   "billing_cycle": { "interval": "month", "frequency": 1 } },
-        "quantity": 1,
-    });
-    let mut out = Vec::new();
-    {
-        let customer = customer.clone();
-        out.push(spec("customer.created", move |ids, ts| {
-            let data = json!({
-                "id": customer, "name": "Sam Miller", "email": "sam@example.com", "status": "active",
-                "locale": "en", "created_at": iso8601(ts), "updated_at": iso8601(ts),
-            });
-            paddle_envelope(ids, ts, "customer.created", data)
-        }));
-    }
-    for (kind, status) in [
-        ("transaction.created", "draft"),
-        ("transaction.paid", "paid"),
-        ("transaction.completed", "completed"),
-    ] {
-        let (customer, transaction, subscription, item) = (
-            customer.clone(),
-            transaction.clone(),
-            subscription.clone(),
-            item.clone(),
-        );
-        out.push(spec(kind, move |ids, ts| {
-            let data = json!({
-                "id": transaction, "status": status, "customer_id": customer, "origin": "web",
-                "subscription_id": if status == "completed" { json!(subscription) } else { Value::Null },
-                "currency_code": "USD", "collection_mode": "automatic", "items": [item],
-                "details": { "totals": { "subtotal": "2900", "tax": "0", "total": "2900", "currency_code": "USD" } },
-                "created_at": iso8601(ts), "updated_at": iso8601(ts),
-            });
-            paddle_envelope(ids, ts, kind, data)
-        }));
-    }
-    for (kind, status) in [
-        ("subscription.created", "active"),
-        ("subscription.activated", "active"),
-    ] {
-        let (customer, transaction, subscription, item) = (
-            customer.clone(),
-            transaction.clone(),
-            subscription.clone(),
-            item.clone(),
-        );
-        out.push(spec(kind, move |ids, ts| {
-            let data = json!({
-                "id": subscription, "status": status, "customer_id": customer,
-                "transaction_id": transaction, "currency_code": "USD", "items": [item],
-                "billing_cycle": { "interval": "month", "frequency": 1 },
-                "current_billing_period": { "starts_at": iso8601(ts), "ends_at": iso8601(ts + 30 * 86_400) },
-                "next_billed_at": iso8601(ts + 30 * 86_400),
-                "created_at": iso8601(ts), "updated_at": iso8601(ts),
-            });
-            paddle_envelope(ids, ts, kind, data)
-        }));
-    }
-    out
-}
-
-// ---------------------------------------------------------------- GitHub
-
-fn github_headers(
-    ids: &mut Ids,
-    event: &str,
-    hook_id: u64,
-    repo_id: u64,
-) -> BTreeMap<String, String> {
-    headers(&[
-        ("content-type", "application/json".to_owned()),
-        ("user-agent", "GitHub-Hookshot/7c3a1e5".to_owned()),
-        ("x-github-delivery", ids.uuid()),
-        ("x-github-event", event.to_owned()),
-        ("x-github-hook-id", hook_id.to_string()),
-        ("x-github-hook-installation-target-id", repo_id.to_string()),
-        (
-            "x-github-hook-installation-target-type",
-            "repository".to_owned(),
-        ),
-    ])
-}
-
-fn github_pull_request(ids: &mut Ids) -> Vec<Spec> {
-    let hook_id = 500_000_000 + ids.next() % 100_000_000;
-    let repo_id = 800_000_000 + ids.next() % 100_000_000;
-    let pr_id = 2_000_000_000 + ids.next() % 900_000_000;
-    let number = 1 + ids.next() % 400;
-    let base_sha = ids.hex(40);
-    let shas = [ids.hex(40), ids.hex(40)];
-    let merge_sha = ids.hex(40);
-    let repo = json!({
-        "id": repo_id, "name": "webhook-app", "full_name": "acme/webhook-app", "private": true,
-        "default_branch": "main", "owner": { "login": "acme", "id": 9_919_191, "type": "Organization" },
-    });
-    let sender = json!({ "login": "octocat", "id": 583_231, "type": "User" });
-    let (pr_base, pr_merge) = (base_sha.clone(), merge_sha.clone());
-    let pr = move |head: &str, state: &str, merged: bool, ts: i64| {
-        json!({
-            "id": pr_id, "number": number, "state": state, "title": "Handle duplicate invoice.paid deliveries",
-            "user": { "login": "octocat", "id": 583_231 },
-            "head": { "ref": "fix/idempotent-webhooks", "sha": head },
-            "base": { "ref": "main", "sha": pr_base },
-            "merged": merged,
-            "merge_commit_sha": if merged { json!(pr_merge) } else { Value::Null },
-            "created_at": iso8601(ts), "updated_at": iso8601(ts),
-        })
-    };
-    let pr = std::rc::Rc::new(pr);
-    let mut out = Vec::new();
-    {
-        let (pr, repo, sender, head) = (pr.clone(), repo.clone(), sender.clone(), shas[0].clone());
-        out.push(spec("pull_request.opened", move |ids, ts| {
-            let body = json!({ "action": "opened", "number": number, "pull_request": pr(&head, "open", false, ts),
-                               "repository": repo, "sender": sender });
-            (github_headers(ids, "pull_request", hook_id, repo_id), compact(&body))
-        }));
-    }
-    {
-        let (pr, repo, sender) = (pr.clone(), repo.clone(), sender.clone());
-        let (before, after) = (shas[0].clone(), shas[1].clone());
-        out.push(spec("pull_request.synchronize", move |ids, ts| {
-            let body = json!({ "action": "synchronize", "number": number, "before": before, "after": after,
-                               "pull_request": pr(&after, "open", false, ts), "repository": repo, "sender": sender });
-            (github_headers(ids, "pull_request", hook_id, repo_id), compact(&body))
-        }));
-    }
-    {
-        let (pr, repo, head) = (pr.clone(), repo.clone(), shas[1].clone());
-        out.push(spec("pull_request_review.submitted", move |ids, ts| {
-            let body = json!({
-                "action": "submitted",
-                "review": { "id": 2_400_000_000_u64 + ids.next() % 1_000_000, "state": "approved",
-                            "commit_id": head, "user": { "login": "hubot", "id": 1_234 }, "submitted_at": iso8601(ts) },
-                "pull_request": pr(&head, "open", false, ts), "repository": repo,
-                "sender": { "login": "hubot", "id": 1_234, "type": "User" },
-            });
-            (github_headers(ids, "pull_request_review", hook_id, repo_id), compact(&body))
-        }));
-    }
-    {
-        let (pr, repo, sender, head) = (pr.clone(), repo.clone(), sender.clone(), shas[1].clone());
-        out.push(spec("pull_request.closed", move |ids, ts| {
-            let body = json!({ "action": "closed", "number": number, "pull_request": pr(&head, "closed", true, ts),
-                               "repository": repo, "sender": sender });
-            (github_headers(ids, "pull_request", hook_id, repo_id), compact(&body))
-        }));
-    }
-    out.push(spec("push", move |ids, ts| {
-        let body = json!({
-            "ref": "refs/heads/main", "before": base_sha, "after": merge_sha,
-            "created": false, "deleted": false, "forced": false,
-            "head_commit": { "id": merge_sha, "message": format!("Merge pull request #{number} from acme/fix/idempotent-webhooks"),
-                             "timestamp": iso8601(ts), "author": { "name": "octocat", "email": "octocat@example.com" } },
-            "pusher": { "name": "octocat", "email": "octocat@example.com" },
-            "repository": repo, "sender": sender,
-        });
-        (github_headers(ids, "push", hook_id, repo_id), compact(&body))
-    }));
-    out
 }
 
 // ---------------------------------------------------------------- Standard Webhooks
@@ -713,95 +710,6 @@ fn linear_issue(ids: &mut Ids) -> Vec<Spec> {
     out
 }
 
-// ---------------------------------------------------------------- Shopify
-
-const SHOPIFY_API_VERSION: &str = "2025-10";
-
-fn shopify_delivery(
-    ids: &mut Ids,
-    topic: &str,
-    ts: i64,
-    event_id: &str,
-    body: &Value,
-) -> (BTreeMap<String, String>, Vec<u8>) {
-    (
-        headers(&[
-            ("content-type", "application/json".to_owned()),
-            ("x-shopify-api-version", SHOPIFY_API_VERSION.to_owned()),
-            ("x-shopify-event-id", event_id.to_owned()),
-            ("x-shopify-shop-domain", "acme-dev.myshopify.com".to_owned()),
-            ("x-shopify-topic", topic.to_owned()),
-            (
-                "x-shopify-triggered-at",
-                iso8601(ts).replace('Z', ".000000Z"),
-            ),
-            ("x-shopify-webhook-id", ids.uuid()),
-        ]),
-        compact(body),
-    )
-}
-
-fn shopify_order(ids: &mut Ids) -> Vec<Spec> {
-    let order_id = 5_000_000_000_000 + ids.next() % 900_000_000_000;
-    let line_item = 13_000_000_000_000 + ids.next() % 900_000_000_000;
-    let customer = 7_000_000_000_000 + ids.next() % 900_000_000_000;
-    let fulfillment = 4_000_000_000_000 + ids.next() % 900_000_000_000;
-    let number = 1_000 + ids.next() % 9_000;
-    let order = move |ts: i64, financial: &str, fulfillment_status: Option<&str>| {
-        json!({
-            "id": order_id,
-            "admin_graphql_api_id": format!("gid://shopify/Order/{order_id}"),
-            "name": format!("#{number}"),
-            "order_number": number,
-            "email": "kim@example.com",
-            "created_at": iso8601(ts).replace('Z', "-00:00"),
-            "updated_at": iso8601(ts).replace('Z', "-00:00"),
-            "currency": "USD",
-            "current_total_price": "58.00",
-            "financial_status": financial,
-            "fulfillment_status": fulfillment_status,
-            "customer": { "id": customer, "email": "kim@example.com", "first_name": "Kim" },
-            "line_items": [{ "id": line_item, "title": "Webhook Mug", "quantity": 2, "price": "29.00", "sku": "MUG-01" }],
-        })
-    };
-    let order = std::rc::Rc::new(order);
-    let mut out = Vec::new();
-    for (topic, financial, fulfilled) in [
-        ("orders/create", "pending", None),
-        ("orders/paid", "paid", None),
-    ] {
-        let order = order.clone();
-        out.push(spec(topic, move |ids, ts| {
-            let event_id = ids.uuid();
-            shopify_delivery(ids, topic, ts, &event_id, &order(ts, financial, fulfilled))
-        }));
-    }
-    // One merchant action (fulfilling the order) emits both deliveries: they share an event ID.
-    let shared_event = ids.uuid();
-    {
-        let shared_event = shared_event.clone();
-        out.push(spec("fulfillments/create", move |ids, ts| {
-            let body = json!({
-                "id": fulfillment, "order_id": order_id, "status": "success",
-                "created_at": iso8601(ts).replace('Z', "-00:00"),
-                "tracking_company": "UPS", "tracking_number": "1Z999AA10123456784",
-                "line_items": [{ "id": line_item, "quantity": 2 }],
-            });
-            shopify_delivery(ids, "fulfillments/create", ts, &shared_event, &body)
-        }));
-    }
-    out.push(spec("orders/fulfilled", move |ids, ts| {
-        shopify_delivery(
-            ids,
-            "orders/fulfilled",
-            ts,
-            &shared_event,
-            &order(ts, "paid", Some("fulfilled")),
-        )
-    }));
-    out
-}
-
 // ---------------------------------------------------------------- ElevenLabs
 
 fn elevenlabs_delivery(kind: &str, ts: i64, data: Value) -> (BTreeMap<String, String>, Vec<u8>) {
@@ -918,6 +826,40 @@ impl Ids {
         )
     }
 
+    /// A new ID of the same form as `old`, for one that a provider or a merchant made up.
+    fn like(&mut self, old: &str) -> String {
+        let is_uuid = |text: &str| {
+            text.len() == 36
+                && text.bytes().enumerate().all(|(i, b)| match i {
+                    8 | 13 | 18 | 23 => b == b'-',
+                    _ => b.is_ascii_hexdigit(),
+                })
+        };
+        if let Some(at) = old.len().checked_sub(36)
+            && old.get(at..).is_some_and(is_uuid)
+        {
+            return format!("{}{}", &old[..at], self.uuid());
+        }
+        let at = old.rfind(['_', '-', '/']).map_or(0, |at| at + 1);
+        let (prefix, rest) = old.split_at(at);
+        let all = |test: fn(&u8) -> bool| !rest.is_empty() && rest.as_bytes().iter().all(test);
+        let new = if all(u8::is_ascii_digit) && rest.len() >= 6 {
+            let first = 1 + self.next() % 9;
+            format!("{first}{}", self.digits(rest.len() - 1))
+        } else if rest.len() == 26 && rest.starts_with("01") {
+            return self.paddle_id(prefix);
+        } else if rest.len() >= 32 && all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            self.hex(rest.len())
+        } else if rest.len() >= 32 && all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')) {
+            self.pick(b"0123456789ABCDEF", rest.len())
+        } else if all(|b| !b.is_ascii_uppercase()) {
+            self.pick(b"0123456789abcdefghjkmnpqrstvwxyz", rest.len().max(24))
+        } else {
+            self.base62(rest.len().max(24))
+        };
+        format!("{prefix}{new}")
+    }
+
     /// RFC 4122 version 4 layout.
     fn uuid(&mut self) -> String {
         let h = self.hex(32);
@@ -953,7 +895,7 @@ mod tests {
         for info in SCENARIOS {
             let provider = info.provider;
             let secret = match provider {
-                Provider::StandardWebhooks | Provider::Clerk => {
+                Provider::StandardWebhooks | Provider::Clerk | Provider::PortOne => {
                     "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
                 }
                 _ => "dev_secret",
@@ -979,7 +921,11 @@ mod tests {
                 let body: Value = serde_json::from_slice(&event.body).expect("json body");
                 assert!(body.is_object());
                 let headers = event.signed_headers(provider, secret).expect("sign");
-                assert_eq!(Provider::detect(&headers), Some(provider));
+                let detected = match provider {
+                    Provider::PortOne => Provider::StandardWebhooks,
+                    other => other,
+                };
+                assert_eq!(Provider::detect(&headers), Some(detected));
                 verify_webhook(
                     provider,
                     secret,
@@ -1069,12 +1015,5 @@ mod tests {
                 "{provider:?} has a scenario"
             );
         }
-    }
-
-    #[test]
-    fn formats_utc_timestamps() {
-        assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
-        assert_eq!(iso8601(1_764_590_000), "2025-12-01T11:53:20Z");
-        assert_eq!(iso8601(951_825_600), "2000-02-29T12:00:00Z");
     }
 }

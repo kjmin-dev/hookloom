@@ -8,7 +8,11 @@ export type ProviderName =
   | 'clerk'
   | 'linear'
   | 'shopify'
+  | 'shopify_events'
   | 'elevenlabs'
+  | 'polar'
+  | 'portone'
+  | 'tosspayments'
   /** No recognized signature header (`provider: null` from the API). */
   | 'unknown';
 
@@ -45,7 +49,11 @@ const PROVIDERS: readonly ProviderName[] = [
   'clerk',
   'linear',
   'shopify',
+  'shopify_events',
   'elevenlabs',
+  'polar',
+  'portone',
+  'tosspayments',
   'unknown',
 ];
 
@@ -86,9 +94,10 @@ export function parsePayload(rawBody: string): Readonly<Record<string, unknown>>
 }
 
 /**
- * Event name as each provider labels it: `type` (Stripe, Standard Webhooks, Clerk, ElevenLabs),
- * `event_type` (Paddle), `X-GitHub-Event` + `action` (GitHub), `type` + `action` (Linear), and the
- * `X-Shopify-Topic` header (Shopify).
+ * Event name as each provider labels it: `type` (Stripe, Standard Webhooks, Clerk, ElevenLabs,
+ * Polar, PortOne), `event_type` (Paddle), `eventType` (Toss Payments), `X-GitHub-Event` + `action`
+ * (GitHub), `type` + `action` (Linear), the `X-Shopify-Topic` header (Shopify webhooks), and
+ * `topic` + `action` (Shopify Events).
  */
 export function deriveEventName(
   provider: ProviderName,
@@ -118,6 +127,18 @@ export function deriveEventName(
     }
     case 'shopify':
       return header('x-shopify-topic') ?? 'shopify.unknown';
+    case 'shopify_events': {
+      const topic = field('topic') ?? header('shopify-topic');
+      const action = field('action');
+      if (topic) return action ? `${topic}.${action}` : topic;
+      return 'shopify_events.unknown';
+    }
+    case 'tosspayments':
+      // The one event without a type.
+      return (
+        field('eventType') ??
+        (field('secret') && field('status') ? 'DEPOSIT_CALLBACK' : 'tosspayments.unknown')
+      );
     default:
       return field('type') ?? `${provider}.unknown`;
   }

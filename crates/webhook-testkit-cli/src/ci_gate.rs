@@ -11,9 +11,11 @@ use std::time::Duration;
 use clap::ValueEnum;
 use http::Uri;
 use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt as _;
 use webhook_testkit_core::simulate::{
-    Fixture, Override, ScenarioOptions, SimulateError, SimulatedEvent, StripeOptions,
-    build_scenario, check_overrides, scenarios_for, stripe_api_objects,
+    ApiObject, Fixture, OrderOptions, Override, ScenarioOptions, SimulateError, SimulatedEvent,
+    StripeOptions, api_objects, build_scenario, check_overrides, has_api, scenarios_for,
 };
 use webhook_testkit_core::{
     CapturedDelivery, ChaosMode, Provider, SignedTimestamp, TestkitError, build_chaos_schedule,
@@ -23,8 +25,8 @@ use crate::chaos::{
     ChaosError, ChaosReport, ChaosRunConfig, FindingKind, preview, replay_request, run_chaos,
 };
 use crate::outbound::{self, Exchange, HttpClient};
+use crate::provider_api::{ProviderApi, default_env, display_name};
 use crate::server_process::{ServerError, ServerProcess, accepts_connections, shell};
-use crate::stripe_api::StripeApi;
 use state::Slots;
 
 /// Exit code when the server misbehaved (same meaning as `chaos run` and `simulate`).
@@ -36,7 +38,7 @@ const TEST_SECRET: &str = "whsec_aG9va2xvb20tY2ktZ2F0ZS10ZXN0LXNlY3JldCE=";
 const SHARED_SECRET_ENV: &str = "WEBHOOK_TESTKIT_SECRET";
 /// Far outside every provider's replay window.
 const EXPIRED_BY_SEC: u64 = 900;
-/// For one run of the `--assert` or `--state` command.
+/// For one run of the `--prepare`, `--assert` or `--state` command.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const SETTLE_POLL: Duration = Duration::from_millis(200);
 const SERVER_LOG_LINES: usize = 40;
@@ -48,7 +50,7 @@ pub enum SkippableCheck {
     DuplicateStorm,
     /// Stripe may send two events with different IDs for one change; they must take effect once.
     TwinEvents,
-    /// With `--stripe-api`: an event that arrives while the API fails must not get lost.
+    /// With `--api`: an event that arrives while the API fails must not get lost.
     ApiOutage,
     /// A reversed or shuffled chain must not crash the handler, or leave it in another state.
     OutOfOrder,
@@ -68,11 +70,15 @@ pub struct GateConfig {
     pub provider: Provider,
     /// Empty means every scenario of the provider, unless there are fixtures.
     pub scenarios: Vec<String>,
-    /// Recorded Stripe chains, fired after the scenarios.
+    /// Recorded chains, fired after the scenarios.
     pub fixtures: Vec<Fixture>,
     pub stripe: StripeOptions,
+    /// What the simulated orders cost, for payment gateways.
+    pub amount: Option<i64>,
     pub overrides: Vec<Override>,
-    pub stripe_api: Option<StripeApiConfig>,
+    pub api: Option<ApiConfig>,
+    /// Creates what the events refer to, before every check.
+    pub prepare: Option<String>,
     pub secret: SecretSource,
     /// Variables the server reads its signing secret from.
     pub secret_env: Vec<String>,
@@ -90,9 +96,9 @@ pub struct GateConfig {
     pub timeout: Duration,
 }
 
-/// Where to run the stand-in for the Stripe API, and how the server learns its address.
+/// Where to run the stand-in for the provider's API, and how the server learns its address.
 #[derive(Debug, Clone)]
-pub struct StripeApiConfig {
+pub struct ApiConfig {
     pub listen: SocketAddr,
     pub env: String,
 }
@@ -182,8 +188,10 @@ pub enum GateError {
         command: String,
         source: std::io::Error,
     },
-    #[error("cannot run the Stripe API stand-in at {0}: {1}")]
-    StripeApi(SocketAddr, std::io::Error),
+    #[error("cannot run the API stand-in at {0}: {1}")]
+    Api(SocketAddr, std::io::Error),
+    #[error("the --prepare command failed: {0}")]
+    Prepare(String),
     #[error("the --state command failed: {0}")]
     State(String),
     #[error("interrupted")]
@@ -269,6 +277,8 @@ struct Chain {
     scenario: String,
     event_names: Vec<String>,
     events: Vec<CapturedDelivery>,
+    /// What the provider's API returns about it.
+    objects: Vec<ApiObject>,
 }
 
 struct Gate<'a> {
@@ -281,7 +291,7 @@ struct Gate<'a> {
     end_sec: i64,
     /// What the server sees, for the user's commands.
     env: &'a [(String, String)],
-    api: Option<StripeApi>,
+    api: Option<ProviderApi>,
     /// From the baseline, one per chain.
     references: Vec<Reference>,
 }
@@ -315,29 +325,75 @@ impl Gate<'_> {
             seed: id_seed,
             end_sec: self.end_sec,
             stripe: self.config.stripe.clone(),
+            order: OrderOptions {
+                id: None,
+                amount: self.config.amount,
+            },
             overrides: self.config.overrides.clone(),
         };
         let scenarios = self.scenarios.iter().map(|scenario| {
             let events = build_scenario(self.config.provider, scenario, &options)?;
-            if let Some(api) = &self.api {
-                let objects = stripe_api_objects(scenario, &options)?;
-                api.add_chain(objects, events.iter().map(|event| event.body.as_slice()));
-            }
-            self.chain(scenario, &events)
+            let objects = api_objects(self.config.provider, scenario, &options)?;
+            self.chain(scenario, &events, objects)
         });
         let fixtures = self.config.fixtures.iter().enumerate().map(|(i, fixture)| {
             // Two fixtures may hold the same events.
             let fresh = fixture.with_fresh_ids(id_seed.wrapping_add(i as u64));
             let events = fresh.events(options.end_sec, &options.overrides)?;
-            if let Some(api) = &self.api {
-                api.add_chain(Vec::new(), events.iter().map(|event| event.body.as_slice()));
-            }
-            self.chain(&fixture.name, &events)
+            self.chain(&fixture.name, &events, Vec::new())
         });
         scenarios.chain(fixtures).collect()
     }
 
-    fn chain(&self, scenario: &str, events: &[SimulatedEvent]) -> Result<Chain, GateError> {
+    /// The chains of a check, once everything a handler looks up for them exists: the objects in
+    /// the provider's API, and what `--prepare` creates in the user's database.
+    async fn prepared_chains(&self, check: &str) -> Result<Vec<Chain>, GateError> {
+        let chains = self.chains(check)?;
+        if let Some(api) = &self.api {
+            for chain in &chains {
+                api.add_chain(
+                    chain.objects.clone(),
+                    chain.events.iter().map(|event| event.raw_body.as_slice()),
+                );
+            }
+        }
+        let Some(command) = &self.config.prepare else {
+            return Ok(chains);
+        };
+        let input: Vec<Value> = chains
+            .iter()
+            .map(|chain| {
+                let events: Vec<Value> = chain
+                    .event_names
+                    .iter()
+                    .zip(&chain.events)
+                    .map(|(name, event)| {
+                        let body: Value =
+                            serde_json::from_slice(&event.raw_body).unwrap_or_default();
+                        json!({ "name": name, "body": body })
+                    })
+                    .collect();
+                let objects: Vec<&Value> = chain.objects.iter().map(|o| &o.value).collect();
+                json!({ "scenario": chain.scenario, "events": events, "objects": objects })
+            })
+            .collect();
+        let input = json!(input).to_string().into_bytes();
+        match run_command(command, self.env, input, COMMAND_TIMEOUT).await? {
+            Some(output) if output.status.success() => Ok(chains),
+            Some(output) => Err(GateError::Prepare(describe_failure(&output))),
+            None => Err(GateError::Prepare(format!(
+                "no result after {} s",
+                COMMAND_TIMEOUT.as_secs()
+            ))),
+        }
+    }
+
+    fn chain(
+        &self,
+        scenario: &str,
+        events: &[SimulatedEvent],
+        objects: Vec<ApiObject>,
+    ) -> Result<Chain, GateError> {
         let event_names = events.iter().map(|event| event.name.clone()).collect();
         let events = events
             .iter()
@@ -367,6 +423,7 @@ impl Gate<'_> {
             scenario: scenario.to_owned(),
             event_names,
             events,
+            objects,
         })
     }
 
@@ -414,7 +471,7 @@ impl Gate<'_> {
         {
             return Ok(Err(finding));
         }
-        match run_command(command, self.env, COMMAND_TIMEOUT).await? {
+        match run_command(command, self.env, Vec::new(), COMMAND_TIMEOUT).await? {
             Some(output) if output.status.success() => {
                 Ok(Ok(String::from_utf8_lossy(&output.stdout).into_owned()))
             }
@@ -503,7 +560,7 @@ impl Gate<'_> {
         let mut sent = 0;
         let mut statuses = Vec::new();
         let mut delivered = Vec::new();
-        for chain in self.chains("baseline")? {
+        for chain in self.prepared_chains("baseline").await? {
             let mut durations = Vec::new();
             for event in &chain.events {
                 let exchange = self.send(event, |_, _| {}).await?;
@@ -539,18 +596,37 @@ impl Gate<'_> {
                 }
             }
         }
-        if self.config.provider == Provider::Stripe && statuses.iter().any(|s| *s >= 500) {
-            summary +=
-                "; if the handler looks up your own data, put that into the events (--set, --id)";
-            if self.api.is_none() {
-                summary += ", and if it fetches objects from Stripe, give it an API that has them (--stripe-api)";
-            }
+        if statuses.iter().any(|s| *s >= 500) {
+            summary += &self.advice_on_crashes();
         }
         let mut warnings = Vec::new();
         if findings.is_empty() {
             (findings, warnings) = self.take_references(delivered).await?;
         }
         Ok(CheckReport::ran("baseline", summary, findings).with_warnings(warnings))
+    }
+
+    /// Why a handler that works in production may crash on simulated events.
+    fn advice_on_crashes(&self) -> String {
+        let provider = self.config.provider;
+        let mut advice = match provider {
+            Provider::Stripe => {
+                "; if the handler looks up your own data, put that into the events (--set, --id)"
+            }
+            _ if self.config.prepare.is_none() => {
+                "; if the handler looks up your own data, create it before the events arrive (--prepare), or put it into them (--set)"
+            }
+            _ => "",
+        }
+        .to_owned();
+        if self.api.is_none() && has_api(provider) {
+            let _ = write!(
+                advice,
+                ", and if it fetches objects from {}, give it an API that has them (--api)",
+                display_name(provider)
+            );
+        }
+        advice
     }
 
     /// Storms one event at a time, in chain order, so that a crash is about duplicates and not
@@ -561,7 +637,7 @@ impl Gate<'_> {
         let mut warnings = Vec::new();
         let mut events = 0;
         let mut delivered = Vec::new();
-        for chain in self.chains("duplicate-storm")? {
+        for chain in self.prepared_chains("duplicate-storm").await? {
             for event in &chain.events {
                 events += 1;
                 let mode = ChaosMode::DuplicateStorm { copies };
@@ -598,7 +674,7 @@ impl Gate<'_> {
         let mut findings = Vec::new();
         let mut events = 0;
         let mut delivered = Vec::new();
-        for chain in self.chains("out-of-order/reversed")? {
+        for chain in self.prepared_chains("out-of-order/reversed").await? {
             if chain.events.len() > 1 {
                 events += chain.events.len();
             }
@@ -621,7 +697,7 @@ impl Gate<'_> {
             }
             delivered.push(Delivered::new("the reverse order", chain));
         }
-        for chain in self.chains("out-of-order/shuffled")? {
+        for chain in self.prepared_chains("out-of-order/shuffled").await? {
             // A single event has no other order; it is delivered to keep the chains aligned.
             let seed = reordering_seed(&chain, self.config.seed).unwrap_or_default();
             let report = self
@@ -661,7 +737,7 @@ impl Gate<'_> {
         let mut events = 0;
         let mut delivered = Vec::new();
         let ids = self.chains("twin-events/ids")?;
-        for (chain, other) in self.chains(CHECK)?.into_iter().zip(ids) {
+        for (chain, other) in self.prepared_chains(CHECK).await?.into_iter().zip(ids) {
             let mut twins = Vec::new();
             for (event, other) in chain.events.iter().zip(&other.events) {
                 events += 1;
@@ -701,18 +777,18 @@ impl Gate<'_> {
         ))
     }
 
-    /// Lets the Stripe API fail during each event, and redelivers the event if the handler asked for
-    /// that with anything but a 2xx. The deterministic counterpart of [`Self::crash_retry`]: work
-    /// that fails halfway must neither be lost nor be done twice.
+    /// Lets the provider's API fail during each event, and redelivers the event if the handler asked
+    /// for that with anything but a 2xx. The deterministic counterpart of [`Self::crash_retry`]:
+    /// work that fails halfway must neither be lost nor be done twice.
     async fn api_outage(&self) -> Result<CheckReport, GateError> {
         const CHECK: &str = "api-outage";
         let Some(api) = &self.api else {
-            return Ok(CheckReport::skipped(CHECK, "needs --stripe-api"));
+            return Ok(CheckReport::skipped(CHECK, "needs --api"));
         };
         let mut findings = Vec::new();
         let mut delivered = Vec::new();
         let (mut events, mut affected) = (0, 0);
-        for chain in self.chains(CHECK)? {
+        for chain in self.prepared_chains(CHECK).await? {
             for event in &chain.events {
                 events += 1;
                 let before = api.usage().requests;
@@ -729,21 +805,28 @@ impl Gate<'_> {
                         kind: "retry_rejected",
                         event: event.delivery_id.clone(),
                         detail: format!(
-                            "redelivered after an outage of the Stripe API, it got {}",
+                            "redelivered after an outage of the {} API, it got {}",
+                            display_name(api.provider),
                             describe(&exchange)
                         ),
                     });
                 }
             }
             delivered.push(Delivered::new(
-                "an outage of the Stripe API during each event",
+                format!(
+                    "an outage of the {} API during each event",
+                    display_name(api.provider)
+                ),
                 chain,
             ));
         }
         if affected == 0 {
             return Ok(CheckReport::skipped(
                 CHECK,
-                "the handler did not call the Stripe API before it answered",
+                format!(
+                    "the handler did not call the {} API before it answered",
+                    display_name(api.provider)
+                ),
             ));
         }
         findings.extend(self.compare_state(&delivered).await?);
@@ -756,29 +839,39 @@ impl Gate<'_> {
 
     /// Requests the stand-in could not answer explain failures elsewhere, and are gaps in the test
     /// even when nothing failed.
-    fn api_usage(&self, api: &StripeApi) -> CheckReport {
+    fn api_usage(&self, api: &ProviderApi) -> CheckReport {
+        let name = display_name(api.provider);
+        let (check, gap) = match api.provider {
+            Provider::TossPayments => ("tosspayments-api", "tosspayments_api_gap"),
+            Provider::PortOne => ("portone-api", "portone_api_gap"),
+            _ => ("stripe-api", "stripe_api_gap"),
+        };
         let usage = api.usage();
         let mut notes: Vec<String> = usage.notes().collect();
         if usage.requests == 0 {
+            let env = self
+                .config
+                .api
+                .as_ref()
+                .map_or_else(|| default_env(api.provider), |api| api.env.clone());
             notes.push(format!(
-                "the server never called it; pass ${} to your Stripe SDK as the API base",
-                self.config
-                    .stripe_api
-                    .as_ref()
-                    .map_or("STRIPE_API_BASE", |api| &api.env)
+                "the server never called it; use ${env} as the base of its {name} API calls"
             ));
         }
         CheckReport::ran(
-            "stripe-api",
-            format!("{} requests from your server", usage.requests),
+            check,
+            format!(
+                "{} requests from your server to the {name} API",
+                usage.requests
+            ),
             Vec::new(),
         )
         .with_warnings(
             notes
                 .into_iter()
                 .map(|detail| GateFinding {
-                    kind: "stripe_api_gap",
-                    event: "Stripe API".to_owned(),
+                    kind: gap,
+                    event: format!("{name} API"),
                     detail,
                 })
                 .collect(),
@@ -803,7 +896,7 @@ impl Gate<'_> {
         let mut delivered = Vec::new();
         let (mut events, mut crashes) = (0, 0);
         for point in 1..=points {
-            let chains = self.chains(&format!("{CHECK}/{point}"))?;
+            let chains = self.prepared_chains(&format!("{CHECK}/{point}")).await?;
             for (chain, reference) in chains.into_iter().zip(&self.references) {
                 for (event, usual) in chain.events.iter().zip(&reference.durations) {
                     events += 1;
@@ -896,7 +989,7 @@ impl Gate<'_> {
         };
         let mut findings = Vec::new();
         let mut events = 0;
-        for chain in self.chains(CHECK)? {
+        for chain in self.prepared_chains(CHECK).await? {
             events += chain.events.len();
             let report = self.chaos(mode, self.config.seed, &chain.events).await?;
             findings.extend(chaos_findings(report));
@@ -918,7 +1011,7 @@ impl Gate<'_> {
     ) -> Result<CheckReport, GateError> {
         let mut findings = Vec::new();
         let mut events = 0;
-        for chain in self.chains(check)? {
+        for chain in self.prepared_chains(check).await? {
             for event in &chain.events {
                 events += 1;
                 let exchange = self.send(event, &forge).await?;
@@ -1036,7 +1129,7 @@ impl Delivered {
 
 /// The ID a Stripe event carries in its body.
 fn event_id(event: &CapturedDelivery) -> String {
-    serde_json::from_slice::<serde_json::Value>(&event.raw_body)
+    serde_json::from_slice::<Value>(&event.raw_body)
         .ok()
         .and_then(|body| body["id"].as_str().map(str::to_owned))
         .unwrap_or_default()
@@ -1118,18 +1211,32 @@ fn reordering_seed(chain: &Chain, seed: u64) -> Option<u64> {
 async fn run_command(
     command: &str,
     env: &[(String, String)],
+    input: Vec<u8>,
     timeout: Duration,
 ) -> Result<Option<std::process::Output>, GateError> {
-    let mut shell = shell(command);
-    shell
+    let failed = |source| GateError::Command {
+        command: command.to_owned(),
+        source,
+    };
+    let mut child = shell(command)
         .envs(env.iter().map(|(k, v)| (k, v)))
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    match tokio::time::timeout(timeout, shell.output()).await {
-        Ok(output) => output.map(Some).map_err(|source| GateError::Command {
-            command: command.to_owned(),
-            source,
-        }),
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(failed)?;
+    let stdin = child.stdin.take();
+    // At the same time as the output is read, or two full pipes would wait for each other. A
+    // command that does not read its input closes the pipe early, which is no error.
+    let feed = async move {
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.write_all(&input).await;
+        }
+    };
+    let finished = async { tokio::join!(feed, child.wait_with_output()).1 };
+    match tokio::time::timeout(timeout, finished).await {
+        Ok(output) => output.map(Some).map_err(failed),
         Err(_) => Ok(None),
     }
 }
@@ -1155,7 +1262,7 @@ async fn wait_until_settled(
     let mut last = "it did not finish".to_owned();
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if let Some(output) = run_command(&settle.command, env, left).await? {
+        if let Some(output) = run_command(&settle.command, env, Vec::new(), left).await? {
             if output.status.success() {
                 return Ok(None);
             }
@@ -1187,7 +1294,7 @@ async fn run_assertion(
     {
         return Ok(CheckReport::ran("assert", summary, vec![finding]));
     }
-    let failure = match run_command(command, server_env, COMMAND_TIMEOUT).await? {
+    let failure = match run_command(command, server_env, Vec::new(), COMMAND_TIMEOUT).await? {
         Some(output) if output.status.success() => None,
         Some(output) => Some(describe_failure(&output)),
         None => Some(format!("no result after {} s", COMMAND_TIMEOUT.as_secs())),
@@ -1242,11 +1349,11 @@ pub async fn run_gate(client: &HttpClient, config: &GateConfig) -> Result<GateRe
     for name in &config.secret_env {
         env.push((name.clone(), config.secret.value().to_owned()));
     }
-    let api = match &config.stripe_api {
-        Some(StripeApiConfig { listen, env: name }) => {
-            let api = StripeApi::start(*listen)
+    let api = match &config.api {
+        Some(ApiConfig { listen, env: name }) => {
+            let api = ProviderApi::start(config.provider, *listen)
                 .await
-                .map_err(|err| GateError::StripeApi(*listen, err))?;
+                .map_err(|err| GateError::Api(*listen, err))?;
             env.push((name.clone(), api.base_url()));
             Some(api)
         }
@@ -1404,8 +1511,10 @@ mod tests {
             scenarios: Vec::new(),
             fixtures: Vec::new(),
             stripe: StripeOptions::default(),
+            amount: None,
             overrides: Vec::new(),
-            stripe_api: None,
+            api: None,
+            prepare: None,
             secret: SecretSource::BuiltIn,
             secret_env: vec![default_secret_env(provider)],
             copies: 4,

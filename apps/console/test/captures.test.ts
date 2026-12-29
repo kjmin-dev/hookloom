@@ -88,6 +88,18 @@ describe('console capture feed', () => {
     expect(deriveEventName('elevenlabs', {}, { type: 'post_call_transcription' })).toBe(
       'post_call_transcription',
     );
+    expect(deriveEventName('polar', {}, { type: 'order.paid' })).toBe('order.paid');
+    expect(deriveEventName('portone', {}, { type: 'Transaction.Paid' })).toBe('Transaction.Paid');
+    expect(deriveEventName('shopify_events', {}, { topic: 'Product', action: 'update' })).toBe(
+      'Product.update',
+    );
+    expect(
+      deriveEventName('tosspayments', {}, { eventType: 'PAYMENT_STATUS_CHANGED', data: {} }),
+    ).toBe('PAYMENT_STATUS_CHANGED');
+    expect(
+      deriveEventName('tosspayments', {}, { secret: 'ps_1', status: 'DONE', orderId: 'a' }),
+    ).toBe('DEPOSIT_CALLBACK');
+    expect(deriveEventName('tosspayments', {}, {})).toBe('tosspayments.unknown');
   });
 
   it('picks the most frequent event for codegen and names the schema', () => {

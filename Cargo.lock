@@ -1418,6 +1418,7 @@ dependencies = [
 name = "webhook-testkit"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "clap",
  "futures-util",
  "http",
