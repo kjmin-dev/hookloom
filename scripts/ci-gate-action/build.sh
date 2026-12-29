@@ -3,12 +3,12 @@
 set -euo pipefail
 
 if ! command -v rustup >/dev/null; then
-  echo "::error::The Hookloom gate builds from source and needs rustup on the runner."
+  echo "::error::The Webhook Testkit gate builds from source and needs rustup on the runner."
   exit 1
 fi
 
 cd "$GITHUB_ACTION_PATH"
 toolchain=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
 rustup toolchain install "$toolchain" --profile minimal --no-self-update
-RUSTFLAGS='' CARGO_TARGET_DIR="$RUNNER_TEMP/hookloom-target" \
-  cargo "+$toolchain" install --locked --path crates/hookloom-cli --root "$HOOKLOOM_ROOT"
+RUSTFLAGS='' CARGO_TARGET_DIR="$RUNNER_TEMP/webhook-testkit-target" \
+  cargo "+$toolchain" install --locked --path crates/webhook-testkit-cli --root "$WEBHOOK_TESTKIT_ROOT"

@@ -134,7 +134,7 @@ export class TunnelRoom {
     if (forwardedTo === 0) this.settle(deliveryId, { kind: 'disconnected' });
 
     const result = await outcome;
-    const idHeader = { 'x-hookloom-delivery-id': deliveryId };
+    const idHeader = { 'x-webhook-testkit-delivery-id': deliveryId };
     switch (result.kind) {
       case 'ack': {
         const code = result.ack.status_code;

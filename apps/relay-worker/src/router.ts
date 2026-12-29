@@ -10,7 +10,7 @@ export interface DurableNamespaceLike<Id> {
 export interface RelayEnv<Id = unknown> {
   readonly TUNNEL_HUB: DurableNamespaceLike<Id>;
   /** Shared secret a CLI must present as `Authorization: Bearer <token>` to attach. */
-  readonly HOOKLOOM_RELAY_TOKEN?: string;
+  readonly WEBHOOK_TESTKIT_RELAY_TOKEN?: string;
 }
 
 export type RelayRoute =
@@ -69,7 +69,7 @@ export async function handleRelayRequest<Id>(
 ): Promise<Response> {
   const url = new URL(request.url);
   if (url.pathname === '/healthz') {
-    return Response.json({ ok: true, service: 'hookloom-relay' });
+    return Response.json({ ok: true, service: 'webhook-testkit-relay' });
   }
 
   const route = parseRelayRoute(url.pathname);
@@ -79,7 +79,7 @@ export async function handleRelayRequest<Id>(
     if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
       return errorResponse(426, 'websocket_upgrade_required', { upgrade: 'websocket' });
     }
-    const expected = env.HOOKLOOM_RELAY_TOKEN;
+    const expected = env.WEBHOOK_TESTKIT_RELAY_TOKEN;
     if (!expected) return errorResponse(503, 'relay_token_not_configured');
     const presented = bearerToken(request);
     if (!presented || !(await constantTimeEqualText(presented, expected))) {

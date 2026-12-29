@@ -1,4 +1,4 @@
-# Contributing to Hookloom
+# Contributing to Webhook Testkit
 
 ## Prerequisites
 

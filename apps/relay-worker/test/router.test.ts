@@ -19,7 +19,7 @@ function fakeEnv(token?: string) {
         },
       }),
     },
-    ...(token === undefined ? {} : { HOOKLOOM_RELAY_TOKEN: token }),
+    ...(token === undefined ? {} : { WEBHOOK_TESTKIT_RELAY_TOKEN: token }),
   };
   return { env, routed };
 }
@@ -32,7 +32,7 @@ describe('relay worker routing', () => {
   it('serves /healthz', async () => {
     const { env } = fakeEnv();
     const res = await handleRelayRequest(new Request('https://relay.test/healthz'), env);
-    expect(await res.json()).toEqual({ ok: true, service: 'hookloom-relay' });
+    expect(await res.json()).toEqual({ ok: true, service: 'webhook-testkit-relay' });
   });
 
   it('routes public /ingest/:endpointId to the matching Durable Object without a token', async () => {

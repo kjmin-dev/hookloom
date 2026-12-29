@@ -16,7 +16,7 @@ export const FALLBACK_TARGET = 'http://localhost:3000';
 export type SignatureMode = 'resign' | 'preserve';
 
 export interface ReplayDefaults {
-  /** `hookloom connect --forward`; `null` for `hookloom listen`. */
+  /** `webhook-testkit connect --forward`; `null` for `webhook-testkit listen`. */
   readonly defaultTarget: string | null;
   /** Whether the CLI holds a signing secret. The secret itself is never sent here. */
   readonly hasSecret: boolean;

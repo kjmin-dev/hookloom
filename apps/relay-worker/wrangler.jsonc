@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "hookloom-relay",
+  "name": "webhook-testkit-relay",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
   "durable_objects": {

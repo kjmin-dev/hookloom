@@ -1,4 +1,4 @@
-name: Hookloom webhook gate
+name: Webhook Testkit gate
 description: Start your server and fail the build when its webhook route is not idempotent or accepts forged signatures.
 branding:
   icon: shield
@@ -87,17 +87,17 @@ runs:
       uses: actions/cache@v6
       with:
         path: ${{ steps.source.outputs.root }}
-        key: hookloom-ci-gate-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.digest }}
+        key: webhook-testkit-ci-gate-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.digest }}
     - if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
       env:
-        HOOKLOOM_ROOT: ${{ steps.source.outputs.root }}
+        WEBHOOK_TESTKIT_ROOT: ${{ steps.source.outputs.root }}
       run: '"$GITHUB_ACTION_PATH/scripts/ci-gate-action/build.sh"'
     - id: gate
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
-        HOOKLOOM_ROOT: ${{ steps.source.outputs.root }}
+        WEBHOOK_TESTKIT_ROOT: ${{ steps.source.outputs.root }}
         GATE_COMMAND: ${{ inputs.command }}
         GATE_PROVIDER: ${{ inputs.provider }}
         GATE_URL: ${{ inputs.url }}

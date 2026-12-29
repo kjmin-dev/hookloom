@@ -1,4 +1,4 @@
-/** Capture records served by `hookloom listen` / `hookloom connect` at `GET /api/captures`. */
+/** Capture records served by `webhook-testkit listen` / `webhook-testkit connect` at `GET /api/captures`. */
 
 export type ProviderName =
   | 'stripe'
@@ -221,15 +221,15 @@ export function schemaNameFor(provider: ProviderName, eventName: string): string
 }
 
 /**
- * The `hookloom chaos run` invocation that replays one capture as a duplicate storm. The target is
+ * The `webhook-testkit chaos run` invocation that replays one capture as a duplicate storm. The target is
  * an origin, so the replay goes to the path the capture was originally delivered to.
  */
 export function chaosRunCommand(deliveryId: string, copies: number): string {
   return [
-    'hookloom chaos run --db hookloom.db',
+    'webhook-testkit chaos run --db webhook-testkit.db',
     '  --target http://localhost:3000',
     `  --delivery ${deliveryId}`,
     `  --mode duplicate-storm --copies ${copies}`,
-    '  --secret "$HOOKLOOM_WEBHOOK_SECRET"',
+    '  --secret "$WEBHOOK_TESTKIT_SECRET"',
   ].join(' \\\n');
 }

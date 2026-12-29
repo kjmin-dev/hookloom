@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { generateVitestIdempotencySuite, inferZodSchemaSource } from '../src/index.js';
 
-describe('@hookloom/codegen schema inference and Vitest suite generation', () => {
+describe('@webhook-testkit/codegen schema inference and Vitest suite generation', () => {
   it('infers optional fields and nullable unions across evolving webhook deliveries', () => {
     const zodCode = inferZodSchemaSource('SubscriptionUpdatedSchema', [
       { id: 'evt_1', livemode: true, discount: null },

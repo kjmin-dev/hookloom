@@ -1,5 +1,5 @@
 /**
- * WebSocket wire envelopes shared with `hookloom_core::TunnelEnvelope` (Rust).
+ * WebSocket wire envelopes shared with `webhook_testkit_core::TunnelEnvelope` (Rust).
  *
  * The wire format is the Rust serde representation: an internally tagged object whose `type`
  * and field names are snake_case. `fixtures/tunnel/*.json` pins the format for both languages.

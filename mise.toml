@@ -52,7 +52,7 @@ run = [
 ]
 
 [tasks."e2e:tunnel"]
-description = "Run relay Worker (wrangler dev) + hookloom connect + HMAC-verifying target end to end"
+description = "Run relay Worker (wrangler dev) + webhook-testkit connect + HMAC-verifying target end to end"
 depends = ["install"]
 run = "node scripts/e2e-tunnel.mjs"
 
