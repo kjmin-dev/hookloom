@@ -145,6 +145,19 @@ async fn handle(fixture: &str, state: &State, req: Request<Incoming>) -> Respons
             );
         }
     }
+    // Never recovers from an invoice that came before its customer.
+    if fixture == "rejects-second-order" {
+        let customer = object["customer"].as_str().or(object["id"].as_str());
+        let customer = customer.unwrap_or_default().to_owned();
+        let mut customers = state.customers.lock().expect("customers");
+        let poisoned = format!("poisoned {customer}");
+        if event["type"] == "customer.created" && !customers.contains(&poisoned) {
+            customers.insert(customer);
+        } else if !customers.contains(&customer) {
+            customers.insert(poisoned);
+            return reply(StatusCode::INTERNAL_SERVER_ERROR, "poisoned".to_owned());
+        }
+    }
     if fixture == "needs-user"
         && event["type"] == "checkout.session.completed"
         && object["client_reference_id"] != "user_1"
@@ -156,6 +169,9 @@ async fn handle(fixture: &str, state: &State, req: Request<Incoming>) -> Respons
             Ok(()) => reply(StatusCode::OK, "{\"ok\":true}".to_owned()),
             Err(reason) => reply(StatusCode::INTERNAL_SERVER_ERROR, reason),
         };
+    }
+    if fixture.starts_with("ledger") {
+        return handle_ledger(fixture, state, &event);
     }
     if fixture.starts_with("store") {
         return handle_stored(fixture, state, &event).await;
@@ -294,6 +310,52 @@ async fn handle_payment(provider: Provider, event: &Value) -> Result<(), String>
     }
     let line = format!("order {id} {}\n", payment["status"]);
     std::fs::write(store.join(format!("paid-{id}")), line).map_err(|err| err.to_string())
+}
+
+/// Handlers that keep what customers paid, got back and disputed, one file per payment or refund.
+fn handle_ledger(fixture: &str, state: &State, event: &Value) -> Response<Full<Bytes>> {
+    const DISPUTE: [&str; 4] = ["needs_response", "under_review", "lost", "won"];
+    let store = std::path::PathBuf::from(std::env::var("FIXTURE_STORE").expect("store"));
+    let object = &event["data"]["object"];
+    let text = |field: &str| object[field].as_str().unwrap_or_default().to_owned();
+    let _writing = state.orders.lock().expect("one writer");
+    let write = |name: String, line: String| std::fs::write(store.join(name), line).expect("line");
+    let payment = text("payment_intent");
+    let known = store.join(format!("paid-{payment}")).exists();
+    match event["type"].as_str().unwrap_or_default() {
+        "checkout.session.completed" => {
+            let line = format!("paid {payment} {}\n", object["amount_total"]);
+            write(format!("paid-{payment}"), line);
+        }
+        // Rejects what it is not registered for, as a strict router does.
+        kind if fixture == "ledger-strict" && kind != "refund.created" => {
+            return reply(StatusCode::BAD_REQUEST, format!("unexpected {kind}"));
+        }
+        // On purpose: Stripe sends it again, and by then the payment is there.
+        "refund.created" | "charge.dispute.closed"
+            if fixture == "ledger-waits-for-payment" && !known =>
+        {
+            return reply(StatusCode::CONFLICT, format!("no payment {payment} yet"));
+        }
+        "refund.created" => {
+            let id = text("id");
+            write(
+                format!("refund-{id}"),
+                format!("refund {id} of {payment} {}\n", object["amount"]),
+            );
+        }
+        kind if kind.starts_with("charge.dispute.") => {
+            let path = store.join(format!("dispute-{}", text("id")));
+            let rank = |line: &str| DISPUTE.iter().position(|s| line.trim_end().ends_with(s));
+            let line = format!("dispute {} {}\n", text("id"), text("status"));
+            let before = std::fs::read_to_string(&path).unwrap_or_default();
+            if fixture == "ledger-overwrites" || rank(&line) > rank(&before) {
+                std::fs::write(path, line).expect("dispute");
+            }
+        }
+        _ => {}
+    }
+    reply(StatusCode::OK, "{\"received\":true}".to_owned())
 }
 
 /// Handlers that keep subscriptions and credits on disk, one file per fact, as a database would.
@@ -770,6 +832,83 @@ fn a_handler_that_fetches_from_stripe_is_tested_against_a_stand_in() {
         unused.stderr.contains("never called it"),
         "{}",
         unused.stderr
+    );
+}
+
+/// Refunds and disputes are about a payment that a reordered delivery brings later.
+#[test]
+fn a_ledger_of_payments_refunds_and_disputes_is_compared() {
+    let run = |fixture: &'static str, extra: &'static [&'static str]| {
+        std::thread::spawn(move || {
+            let store = tempfile::tempdir().expect("tempdir");
+            let port = free_port();
+            let mut gate = gate_command(&server_command(fixture, port), Provider::Stripe, port);
+            gate.env("FIXTURE_STORE", store.path())
+                .args(["--state", r#"cat "$FIXTURE_STORE"/* 2>/dev/null; true"#])
+                .args(["--scenario", "refund", "--scenario", "dispute-won"])
+                .args(["--amount", "42000", "--currency", "krw"])
+                .args(extra);
+            finish(gate)
+        })
+    };
+    let correct = run("ledger", &["--crash-points", "1"]);
+    let overwrites = run("ledger-overwrites", &[]);
+    let waits = run("ledger-waits-for-payment", &[]);
+    let redelivered = run("ledger-waits-for-payment", &["--redeliver"]);
+    let strict = run("ledger-strict", &[]);
+    let registered = run(
+        "ledger-strict",
+        &["--events", "checkout.session.completed,refund.created"],
+    );
+    let typo = run("ledger", &["--events", "charge.refund"]);
+
+    let correct = correct.join().expect("gate thread");
+    assert_eq!(correct.code, Some(0), "{}", correct.stderr);
+    assert_eq!(correct.check("crash-retry")["status"], "passed");
+
+    let overwrites = overwrites.join().expect("gate thread");
+    assert_eq!(
+        overwrites.failed(),
+        ["out-of-order"],
+        "{}",
+        overwrites.stderr
+    );
+    assert!(
+        overwrites
+            .stderr
+            .contains("+ dispute <du_1> needs_response"),
+        "{}",
+        overwrites.stderr
+    );
+
+    // Asking for the event again is a finding unless the user says that it is on purpose.
+    let waits = waits.join().expect("gate thread");
+    assert_eq!(waits.failed(), ["out-of-order"], "{}", waits.stderr);
+    assert!(waits.stderr.contains("--redeliver"), "{}", waits.stderr);
+    let redelivered = redelivered.join().expect("gate thread");
+    assert_eq!(redelivered.code, Some(0), "{}", redelivered.stderr);
+    let summary = redelivered.check("out-of-order")["summary"].to_string();
+    assert!(summary.contains("accepted when sent again"), "{summary}");
+
+    let strict = strict.join().expect("gate thread");
+    assert_eq!(strict.failed(), ["baseline"], "{}", strict.stderr);
+    let registered = registered.join().expect("gate thread");
+    assert_eq!(registered.code, Some(0), "{}", registered.stderr);
+    let typo = typo.join().expect("gate thread");
+    assert_eq!(typo.code, Some(1), "{}", typo.stderr);
+    assert!(typo.stderr.contains("matches no event"), "{}", typo.stderr);
+}
+
+/// `--redeliver` forgives an event that was rejected once, not one that is never accepted.
+#[test]
+fn a_handler_that_keeps_rejecting_an_event_fails_even_with_redelivery() {
+    let run = run_fixture("needs-customer-first", &["--redeliver"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let run = run_fixture("rejects-second-order", &["--redeliver"]);
+    assert_eq!(run.failed(), ["out-of-order"], "{}", run.stderr);
+    assert_eq!(
+        run.kinds("out-of-order"),
+        BTreeSet::from(["retry_rejected"])
     );
 }
 

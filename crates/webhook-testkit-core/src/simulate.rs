@@ -48,6 +48,36 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         description: "renewal invoice fails twice, subscription goes past_due, then is canceled",
     },
     ScenarioInfo {
+        provider: Provider::Stripe,
+        name: "one-time-payment",
+        description: "payment in Checkout: payment intent created -> charge succeeded -> checkout completed -> charge settled",
+    },
+    ScenarioInfo {
+        provider: Provider::Stripe,
+        name: "payment-retry",
+        description: "payment with a saved card, such as an automatic top-up: declined, then succeeds with a second charge",
+    },
+    ScenarioInfo {
+        provider: Provider::Stripe,
+        name: "card-setup",
+        description: "card saved in Checkout without a payment: setup intent -> payment method attached -> checkout completed",
+    },
+    ScenarioInfo {
+        provider: Provider::Stripe,
+        name: "refund",
+        description: "payment -> a third refunded -> the rest refunded -> bank reference",
+    },
+    ScenarioInfo {
+        provider: Provider::Stripe,
+        name: "dispute-lost",
+        description: "payment -> dispute created -> funds withdrawn -> evidence submitted -> lost",
+    },
+    ScenarioInfo {
+        provider: Provider::Stripe,
+        name: "dispute-won",
+        description: "payment -> dispute created -> funds withdrawn -> evidence submitted -> won -> funds reinstated",
+    },
+    ScenarioInfo {
         provider: Provider::Paddle,
         name: "subscription-lifecycle",
         description: "checkout: transaction created/ready/paid/completed, customer, address, subscription created/activated",
@@ -306,6 +336,9 @@ pub struct OrderOptions {
 pub struct ApiObject {
     pub value: Value,
     pub expandable: Map<String, Value>,
+    /// Fields that changed after the last event about the object, as a charge is `disputed` after
+    /// its bank opened a dispute. An API shows them, whatever the events said.
+    pub changed_later: Map<String, Value>,
 }
 
 impl ApiObject {
@@ -316,6 +349,7 @@ impl ApiObject {
                 Value::Object(map) => map,
                 _ => Map::new(),
             },
+            changed_later: Map::new(),
         }
     }
 
@@ -1026,7 +1060,7 @@ mod tests {
         let err = build_scenario(Provider::Stripe, "nope", &options(1)).expect_err("unknown");
         assert_eq!(
             err.to_string(),
-            "unknown scenario `nope` for stripe; available: subscription-lifecycle, payment-failure"
+            "unknown scenario `nope` for stripe; available: subscription-lifecycle, payment-failure, one-time-payment, payment-retry, card-setup, refund, dispute-lost, dispute-won"
         );
         for provider in Provider::ALL {
             assert!(

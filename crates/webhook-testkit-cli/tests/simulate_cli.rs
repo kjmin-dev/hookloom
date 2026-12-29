@@ -505,6 +505,42 @@ async fn stripe_events_are_about_the_users_price() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_events_an_endpoint_is_registered_for_are_sent() {
+    let with = |events: &str| {
+        run_cli(strings(&[
+            "simulate",
+            "stripe",
+            "refund",
+            "--dry-run",
+            "--secret",
+            DEV_SECRET,
+            "--events",
+            events,
+        ]))
+    };
+    let some = with("checkout.session.completed,refund.*").await;
+    assert_eq!(some.code, 0, "{}", some.stderr);
+    let bodies = dry_run_bodies(&some);
+    let sent: Vec<&str> = bodies.iter().filter_map(|b| b["type"].as_str()).collect();
+    assert_eq!(
+        sent,
+        [
+            "checkout.session.completed",
+            "refund.created",
+            "refund.created",
+            "refund.updated"
+        ]
+    );
+    let typo = with("charge.refund").await;
+    assert_eq!(typo.code, 1);
+    assert!(
+        typo.stderr.contains("matches no event") && typo.stderr.contains("charge.refunded"),
+        "{}",
+        typo.stderr
+    );
+}
+
 /// Paddle's SDKs reject a signature that is more than 5 s old, and this chain spans 11 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn events_are_signed_when_they_are_sent() {
@@ -707,9 +743,9 @@ async fn a_handler_can_fetch_the_simulated_objects() {
         ]))
     };
     let api = format!("--stripe-api=127.0.0.1:{port}");
-    for scenario in ["subscription-lifecycle", "payment-failure"] {
-        let known = run("stripe", scenario, &api).await;
-        assert_eq!(known.code, 0, "{scenario}: {}", known.stderr);
+    for scenario in SCENARIOS.iter().filter(|s| s.provider == Provider::Stripe) {
+        let known = run("stripe", scenario.name, &api).await;
+        assert_eq!(known.code, 0, "{}: {}", scenario.name, known.stderr);
     }
     let closed = run("stripe", "payment-failure", "--json").await;
     assert_eq!(closed.code, 3, "the API is gone with the run");

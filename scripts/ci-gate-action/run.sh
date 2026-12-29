@@ -24,6 +24,7 @@ add_each --scenario "$GATE_SCENARIOS"
 add_each --fixture "$GATE_FIXTURES"
 add_each --id "$GATE_IDS"
 add_each --price "$GATE_PRICES"
+add_each --events "$GATE_EVENTS"
 add_each --set "$GATE_SET"
 add_each --secret-env "$GATE_SECRET_ENV"
 add_each --skip "$GATE_SKIP"
@@ -38,6 +39,7 @@ if [[ -n $GATE_URL ]]; then args+=(--url "$GATE_URL"); fi
 if [[ -n $GATE_ASSERT ]]; then args+=(--assert "$GATE_ASSERT"); fi
 if [[ -n $GATE_STATE ]]; then args+=(--state "$GATE_STATE" --crash-points "$GATE_CRASH_POINTS"); fi
 if [[ -n $GATE_SETTLE ]]; then args+=(--settle "$GATE_SETTLE"); fi
+if [[ $GATE_REDELIVER == true ]]; then args+=(--redeliver); fi
 if [[ $GATE_STATUS_ONLY == true ]]; then args+=(--status-only); fi
 # Through the environment, because other processes can read arguments.
 if [[ -n $GATE_SECRET ]]; then export WEBHOOK_TESTKIT_SECRET="$GATE_SECRET"; fi

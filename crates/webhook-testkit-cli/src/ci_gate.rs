@@ -27,6 +27,7 @@ use crate::chaos::{
 use crate::outbound::{self, Exchange, HttpClient};
 use crate::provider_api::{ProviderApi, default_env, display_name};
 use crate::server_process::{ServerError, ServerProcess, accepts_connections, shell};
+use crate::simulate::{check_registered, is_registered};
 use state::Slots;
 
 /// Exit code when the server misbehaved (same meaning as `chaos run` and `simulate`).
@@ -76,6 +77,10 @@ pub struct GateConfig {
     /// What the simulated orders cost, for payment gateways.
     pub amount: Option<i64>,
     pub overrides: Vec<Override>,
+    /// The events the endpoint is registered for; none means all.
+    pub events: Vec<String>,
+    /// Whether a rejected event may be accepted later when events arrive out of order.
+    pub redeliver: bool,
     pub api: Option<ApiConfig>,
     /// Creates what the events refer to, before every check.
     pub prepare: Option<String>,
@@ -194,6 +199,8 @@ pub enum GateError {
     Prepare(String),
     #[error("the --state command failed: {0}")]
     State(String),
+    #[error("{0}")]
+    Events(String),
     #[error("interrupted")]
     Interrupted,
 }
@@ -277,6 +284,8 @@ struct Chain {
     scenario: String,
     event_names: Vec<String>,
     events: Vec<CapturedDelivery>,
+    /// Name and body of everything that happened, including events the endpoint does not get.
+    history: Vec<(String, Vec<u8>)>,
     /// What the provider's API returns about it.
     objects: Vec<ApiObject>,
 }
@@ -314,9 +323,16 @@ struct Delivered {
 }
 
 impl Gate<'_> {
+    /// The chains with an event that the endpoint is registered for. The others would test nothing.
+    fn chains(&self, check: &str) -> Result<Vec<Chain>, GateError> {
+        let mut chains = self.all_chains(check)?;
+        chains.retain(|chain| !chain.events.is_empty());
+        Ok(chains)
+    }
+
     /// Builds every chain with event IDs that no other check of this run uses. A check that reused
     /// them would only see the target recognize events it already handled.
-    fn chains(&self, check: &str) -> Result<Vec<Chain>, GateError> {
+    fn all_chains(&self, check: &str) -> Result<Vec<Chain>, GateError> {
         let id_seed = check.bytes().fold(self.run_id, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
         });
@@ -352,7 +368,7 @@ impl Gate<'_> {
             for chain in &chains {
                 api.add_chain(
                     chain.objects.clone(),
-                    chain.events.iter().map(|event| event.raw_body.as_slice()),
+                    chain.history.iter().map(|(_, body)| body.as_slice()),
                 );
             }
         }
@@ -393,10 +409,18 @@ impl Gate<'_> {
         events: &[SimulatedEvent],
         objects: Vec<ApiObject>,
     ) -> Result<Chain, GateError> {
-        let event_names = events.iter().map(|event| event.name.clone()).collect();
-        let events = events
+        let history = events
             .iter()
-            .enumerate()
+            .map(|event| (event.name.clone(), event.body.clone()))
+            .collect();
+        let sent = || {
+            events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| is_registered(&self.config.events, &event.name))
+        };
+        let event_names = sent().map(|(_, event)| event.name.clone()).collect();
+        let events = sent()
             .map(|(i, event)| {
                 let headers = event
                     .signed_headers(self.config.provider, self.config.secret.value())
@@ -422,6 +446,7 @@ impl Gate<'_> {
             scenario: scenario.to_owned(),
             event_names,
             events,
+            history,
             objects,
         })
     }
@@ -666,17 +691,75 @@ impl Gate<'_> {
         .with_warnings(warnings))
     }
 
+    /// Sends rejected events again, as a provider does, until all are accepted or a round changes
+    /// nothing. Returns the ones that are still rejected, and the last answer to each.
+    async fn redeliver<'e>(
+        &self,
+        mut rejected: Vec<&'e CapturedDelivery>,
+    ) -> Result<Vec<(&'e CapturedDelivery, Exchange)>, GateError> {
+        loop {
+            let mut still = Vec::new();
+            for event in &rejected {
+                let exchange = self.send(event, |_, _| {}).await?;
+                if exchange.error.is_some() || !is_success(exchange.status_code) {
+                    still.push((*event, exchange));
+                }
+            }
+            if still.is_empty() || still.len() == rejected.len() {
+                return Ok(still);
+            }
+            rejected = still.iter().map(|(event, _)| *event).collect();
+        }
+    }
+
+    /// Decides about the events of `chain` that were rejected when they arrived in another order.
+    /// Without `--redeliver` they are findings. With it, only if they are rejected again.
+    async fn judge_rejected(
+        &self,
+        chain: &Chain,
+        found: Vec<GateFinding>,
+        redelivered: &mut usize,
+    ) -> Result<Vec<GateFinding>, GateError> {
+        let rejected = |finding: &GateFinding| {
+            [FindingKind::ServerError, FindingKind::AllRejected]
+                .iter()
+                .any(|kind| kind.as_str() == finding.kind)
+        };
+        if !self.config.redeliver {
+            return Ok(found);
+        }
+        let (again, mut findings): (Vec<_>, Vec<_>) = found.into_iter().partition(rejected);
+        let events = chain
+            .events
+            .iter()
+            .filter(|event| again.iter().any(|f| f.event == event.delivery_id))
+            .collect();
+        let still = self.redeliver(events).await?;
+        *redelivered += again.len() - still.len();
+        findings.extend(still.into_iter().map(|(event, exchange)| GateFinding {
+            kind: "retry_rejected",
+            event: event.delivery_id.clone(),
+            detail: format!(
+                "rejected before the others had arrived, and again afterwards: {}",
+                describe(&exchange)
+            ),
+        }));
+        Ok(findings)
+    }
+
     /// Delivers every chain backwards, then shuffled. Backwards puts each event ahead of everything
     /// it depends on, which a single shuffle may miss; the shuffle adds overlapping deliveries.
     async fn out_of_order(&self) -> Result<CheckReport, GateError> {
         const CHECK: &str = "out-of-order";
         let mut findings = Vec::new();
         let mut events = 0;
+        let mut redelivered = 0;
         let mut delivered = Vec::new();
         for chain in self.prepared_chains("out-of-order/reversed").await? {
             if chain.events.len() > 1 {
                 events += chain.events.len();
             }
+            let mut found = Vec::new();
             for event in chain.events.iter().rev() {
                 let exchange = self.send(event, |_, _| {}).await?;
                 let kind = if exchange.error.is_some() {
@@ -688,12 +771,13 @@ impl Gate<'_> {
                 } else {
                     continue;
                 };
-                findings.push(GateFinding {
+                found.push(GateFinding {
                     kind: kind.as_str(),
                     event: event.delivery_id.clone(),
                     detail: format!("in reverse order: {}", describe(&exchange)),
                 });
             }
+            findings.extend(self.judge_rejected(&chain, found, &mut redelivered).await?);
             delivered.push(Delivered::new("the reverse order", chain));
         }
         for chain in self.prepared_chains("out-of-order/shuffled").await? {
@@ -702,10 +786,13 @@ impl Gate<'_> {
             let report = self
                 .chaos(ChaosMode::OutOfOrderBurst, seed, &chain.events)
                 .await?;
-            findings.extend(chaos_findings(report).map(|finding| GateFinding {
-                detail: format!("shuffled: {}", finding.detail),
-                ..finding
-            }));
+            let found = chaos_findings(report)
+                .map(|finding| GateFinding {
+                    detail: format!("shuffled: {}", finding.detail),
+                    ..finding
+                })
+                .collect();
+            findings.extend(self.judge_rejected(&chain, found, &mut redelivered).await?);
             delivered.push(Delivered::new("a shuffled order", chain));
         }
         if events == 0 {
@@ -714,12 +801,18 @@ impl Gate<'_> {
                 "no scenario has two events to reorder",
             ));
         }
+        let mut summary =
+            format!("{events} events, reversed and then shuffled within their scenario");
+        if redelivered > 0 {
+            let _ = write!(
+                summary,
+                "; {redelivered} rejected at first and accepted when sent again"
+            );
+        } else if !self.config.redeliver && !findings.is_empty() {
+            summary += "; if the handler rejects an event on purpose until what it is about has arrived, allow that with --redeliver";
+        }
         findings.extend(self.compare_state(&delivered).await?);
-        Ok(CheckReport::ran(
-            CHECK,
-            format!("{events} events, reversed and then shuffled within their scenario"),
-            findings,
-        ))
+        Ok(CheckReport::ran(CHECK, summary, findings))
     }
 
     /// "In some cases, two separate Event objects are generated and sent" (Stripe's webhook docs):
@@ -1360,7 +1453,14 @@ pub async fn run_gate(client: &HttpClient, config: &GateConfig) -> Result<GateRe
         api,
         references: Vec::new(),
     };
-    // Reject a bad scenario, override or secret before starting anything.
+    // Reject a bad scenario, event name, override or secret before starting anything.
+    let everything = gate.all_chains("baseline")?;
+    let happened: Vec<&str> = everything
+        .iter()
+        .flat_map(|chain| &chain.history)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    check_registered(&config.events, &happened).map_err(GateError::Events)?;
     let chains = gate.chains("baseline")?;
     let names = chains.iter().flat_map(|chain| &chain.event_names);
     check_overrides(&config.overrides, names.map(String::as_str))?;
@@ -1506,6 +1606,8 @@ mod tests {
             stripe: StripeOptions::default(),
             amount: None,
             overrides: Vec::new(),
+            events: Vec::new(),
+            redeliver: false,
             api: None,
             prepare: None,
             secret: SecretSource::BuiltIn,

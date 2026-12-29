@@ -119,6 +119,38 @@ pub fn export_events(
     Ok((provider, events))
 }
 
+/// Whether an endpoint that is registered for `patterns` gets the event. A trailing `*` matches a
+/// prefix, and no pattern at all means every event.
+pub fn is_registered(patterns: &[String], event_name: &str) -> bool {
+    patterns.is_empty()
+        || patterns.iter().any(|pattern| {
+            pattern
+                .strip_suffix('*')
+                .map_or(pattern == event_name, |prefix| {
+                    event_name.starts_with(prefix)
+                })
+        })
+}
+
+/// Refuses a pattern that matches none of the events, which is a typo.
+pub fn check_registered(patterns: &[String], event_names: &[&str]) -> Result<(), String> {
+    let unknown = patterns.iter().find(|pattern| {
+        !event_names
+            .iter()
+            .any(|name| is_registered(std::slice::from_ref(pattern), name))
+    });
+    let Some(unknown) = unknown else {
+        return Ok(());
+    };
+    let mut known = event_names.to_vec();
+    known.sort_unstable();
+    known.dedup();
+    Err(format!(
+        "--events {unknown} matches no event; this run has {}",
+        known.join(", ")
+    ))
+}
+
 /// Signs every event of the chain over its exact body.
 pub fn sign_chain(
     provider: Provider,

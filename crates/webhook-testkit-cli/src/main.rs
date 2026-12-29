@@ -193,6 +193,11 @@ enum Command {
         /// Check to leave out (repeatable).
         #[arg(long, value_enum, value_name = "CHECK")]
         skip: Vec<ci_gate::SkippableCheck>,
+        /// In `out-of-order`, send an event again that your handler rejected, after the others, as
+        /// the provider does. For a handler that answers with an error on purpose when what the
+        /// event is about has not arrived yet. Fails only if it keeps rejecting the event.
+        #[arg(long)]
+        redeliver: bool,
         /// Shell command that prints what your handler stored, one fact per line and in any order,
         /// e.g. `psql "$DATABASE_URL" -Atc 'select id, status from subscriptions'`. Every way of
         /// delivering the events must leave the same lines about them as delivering them once and
@@ -387,6 +392,11 @@ struct SimulatedDataArgs {
     /// optional and may end in `*`; the value is JSON, or else text.
     #[arg(long = "set", value_name = "[EVENT:]PATH=VALUE")]
     overrides: Vec<Override>,
+    /// Send only these events of each chain, comma-separated or repeated, as an endpoint gets only
+    /// those it is registered for, e.g. `checkout.session.completed,charge.refunded`. A name may
+    /// end in `*`. The API stand-in knows about the others too.
+    #[arg(long, value_name = "NAMES", value_delimiter = ',')]
+    events: Vec<String>,
     /// What is paid, in the smallest unit of the currency. For stripe it is the unit amount of the
     /// price: 4900 is $49.00, or 4,900 won with `--currency krw`. For tosspayments and portone it
     /// is the order's total in won, 15000 by default.
@@ -670,6 +680,11 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
                 (scenario, events)
             };
+            let names: Vec<&str> = events.iter().map(|event| event.name.as_str()).collect();
+            simulate::check_registered(&data.events, &names)?;
+            let history: Vec<Vec<u8>> = events.iter().map(|event| event.body.clone()).collect();
+            let mut events = events;
+            events.retain(|event| simulate::is_registered(&data.events, &event.name));
             check_overrides(&data.overrides, events.iter().map(|e| e.name.as_str()))?;
             if dry_run {
                 let chain = simulate::sign_chain(provider, &secret, &events)?;
@@ -689,7 +704,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         .map_err(|err| {
                             format!("cannot run the {api_name} API stand-in at {listen}: {err}")
                         })?;
-                    api.add_chain(objects, events.iter().map(|event| event.body.as_slice()));
+                    api.add_chain(objects, history.iter().map(Vec::as_slice));
                     eprintln!(
                         "webhook-testkit: {api_name} API stand-in at {}",
                         api.base_url()
@@ -749,6 +764,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             copies,
             seed,
             skip,
+            redeliver,
             state,
             crash_points,
             assert,
@@ -794,6 +810,8 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 stripe,
                 amount: data.amount,
                 overrides: data.overrides,
+                events: data.events,
+                redeliver,
                 api: api.map(|listen| ci_gate::ApiConfig {
                     listen,
                     env: api_env.unwrap_or_else(|| provider_api::default_env(provider)),

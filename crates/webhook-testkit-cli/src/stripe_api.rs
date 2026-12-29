@@ -1,8 +1,9 @@
 //! A stand-in for `api.stripe.com` that knows the objects of simulated chains, for handlers that
 //! fetch the current object instead of trusting the event, as Stripe recommends.
 //!
-//! It covers what webhook handlers do: retrieve, list, expand, update and cancel. Anything else is
-//! refused and reported, never answered with made-up data.
+//! It covers what webhook handlers do: retrieve, list, expand, update, cancel a subscription, and
+//! attach or detach a payment method. Anything else is refused and reported, never answered with
+//! made-up data.
 
 use std::collections::BTreeMap;
 
@@ -16,7 +17,8 @@ use crate::json_reply;
 use crate::provider_api::{Backend, Call, Refusal, percent_decode};
 
 /// Collections that exist even when no chain has an object of that type.
-const TYPES: [&str; 14] = [
+const TYPES: [&str; 16] = [
+    "balance_transaction",
     "charge",
     "checkout.session",
     "customer",
@@ -29,6 +31,7 @@ const TYPES: [&str; 14] = [
     "price",
     "product",
     "refund",
+    "setup_intent",
     "subscription",
     "subscription_item",
 ];
@@ -56,7 +59,13 @@ pub struct Store {
 
 impl Backend for Store {
     fn add_chain(&mut self, objects: Vec<ApiObject>, events: &[&[u8]]) {
+        let mut changed_later = Vec::new();
         for object in objects {
+            if let (Some(id), false) =
+                (object.value["id"].as_str(), object.changed_later.is_empty())
+            {
+                changed_later.push((id.to_owned(), object.changed_later));
+            }
             self.put(object.value, object.expandable);
         }
         let mut nested = BTreeMap::new();
@@ -66,6 +75,11 @@ impl Backend for Store {
                 self.known_inside(object, &mut nested);
                 self.update(object.clone());
                 self.update(event);
+            }
+        }
+        for (id, fields) in changed_later {
+            if let Some(Value::Object(map)) = self.objects.get_mut(&id).map(|o| &mut o.value) {
+                map.extend(fields);
             }
         }
         // Not only what the events are about: a price is the same one inside a subscription, on
@@ -126,7 +140,12 @@ type Params = [(String, String)];
 impl Store {
     fn put(&mut self, value: Value, expandable: Map<String, Value>) {
         if let Some(id) = value["id"].as_str().map(str::to_owned) {
-            self.objects.insert(id, ApiObject { value, expandable });
+            let object = ApiObject {
+                value,
+                expandable,
+                changed_later: Map::new(),
+            };
+            self.objects.insert(id, object);
         }
     }
 
@@ -165,6 +184,12 @@ impl Store {
             (&Method::GET, None, ..) => self.list(&kind, params)?,
             (&Method::GET, Some("search"), ..) => return Err(not_implemented()),
             (&Method::GET, Some(id), None, _) => self.get(&kind, id)?.value.clone(),
+            (&Method::GET, Some(id), Some("payment_methods"), None) if kind == "customer" => {
+                self.get(&kind, id)?;
+                let mut params = params.to_vec();
+                params.push(("customer".to_owned(), id.to_owned()));
+                self.list("payment_method", &params)?
+            }
             (&Method::GET, Some(id), Some(field), None) => {
                 let object = self.get(&kind, id)?;
                 object
@@ -176,6 +201,11 @@ impl Store {
                     .ok_or_else(not_implemented)?
             }
             (&Method::POST, Some(id), None, _) => self.modify(&kind, id, params)?,
+            (&Method::POST, Some(id), Some(action @ ("attach" | "detach")), None)
+                if kind == "payment_method" =>
+            {
+                self.attach(id, action == "attach", params)?
+            }
             (&Method::DELETE, Some(id), None, _) if kind == "subscription" => self.cancel(id)?,
             _ => return Err(not_implemented()),
         };
@@ -259,41 +289,33 @@ impl Store {
         }))
     }
 
-    /// Sets metadata and top-level fields the object already has.
+    /// Gives a payment method to a customer, or takes it away.
+    fn attach(&mut self, id: &str, attach: bool, params: &Params) -> Result<Value, Refusal> {
+        let mut value = self.get("payment_method", id)?.value.clone();
+        value["customer"] = if attach {
+            let customer = params
+                .iter()
+                .find_map(|(key, id)| (key == "customer").then_some(id.as_str()))
+                .unwrap_or_default();
+            self.get("customer", customer)?;
+            json!(customer)
+        } else {
+            Value::Null
+        };
+        self.update(value.clone());
+        Ok(value)
+    }
+
+    /// Sets metadata and fields the object already has, also inside other fields, such as
+    /// `invoice_settings[default_payment_method]`.
     fn modify(&mut self, kind: &str, id: &str, params: &Params) -> Result<Value, Refusal> {
         let mut value = self.get(kind, id)?.value.clone();
         for (key, text) in params {
             if key.starts_with("expand[") {
                 continue;
             }
-            if let Some(name) = key
-                .strip_prefix("metadata[")
-                .and_then(|k| k.strip_suffix(']'))
-            {
-                if !value["metadata"].is_object() {
-                    value["metadata"] = json!({});
-                }
-                if let Some(metadata) = value["metadata"].as_object_mut() {
-                    if text.is_empty() {
-                        metadata.remove(name);
-                    } else {
-                        metadata.insert(name.to_owned(), json!(text));
-                    }
-                }
-                continue;
-            }
-            let new = match value.get(key) {
-                Some(Value::Bool(_)) => text.parse().ok().map(Value::Bool),
-                Some(Value::Number(_)) => text.parse::<i64>().ok().map(Value::from),
-                Some(Value::String(_) | Value::Null) if text.is_empty() => Some(Value::Null),
-                Some(Value::String(_)) => Some(json!(text)),
-                Some(Value::Null) => Some(
-                    text.parse::<i64>()
-                        .map_or_else(|_| json!(text), Value::from),
-                ),
-                _ => None,
-            };
-            value[key.as_str()] = new.ok_or_else(|| {
+            let steps: Vec<&str> = key.split(['[', ']']).filter(|s| !s.is_empty()).collect();
+            set(&mut value, &steps, text).ok_or_else(|| {
                 unsupported(format!("webhook-testkit's Stripe API cannot set `{key}`"))
             })?;
         }
@@ -349,6 +371,39 @@ impl Store {
             self.expand(child, rest)
         }
     }
+}
+
+/// Sets the field at `steps` as a form does, where every value is text. `None` when there is no
+/// such field; only metadata may get new ones, and loses those set to nothing.
+fn set(value: &mut Value, steps: &[&str], text: &str) -> Option<()> {
+    let (field, rest) = steps.split_first()?;
+    if let ("metadata", [name]) = (*field, rest) {
+        if !value["metadata"].is_object() {
+            value["metadata"] = json!({});
+        }
+        let metadata = value["metadata"].as_object_mut()?;
+        if text.is_empty() {
+            metadata.remove(*name);
+        } else {
+            metadata.insert((*name).to_owned(), json!(text));
+        }
+        return Some(());
+    }
+    let present = value.as_object_mut()?.get_mut(*field)?;
+    if !rest.is_empty() {
+        return set(present, rest, text);
+    }
+    *present = match present {
+        Value::Bool(_) => Value::Bool(text.parse().ok()?),
+        Value::Number(_) => Value::from(text.parse::<i64>().ok()?),
+        Value::String(_) | Value::Null if text.is_empty() => Value::Null,
+        Value::String(_) => json!(text),
+        Value::Null => text
+            .parse::<i64>()
+            .map_or_else(|_| json!(text), Value::from),
+        Value::Array(_) | Value::Object(_) => return None,
+    };
+    Some(())
 }
 
 fn children(value: &Value) -> Box<dyn Iterator<Item = &Value> + '_> {
@@ -435,20 +490,16 @@ mod tests {
                 ..ScenarioOptions::default()
             };
             let mut store = Store::default();
-            for object in api_objects(Provider::Stripe, scenario, &options).expect("objects") {
-                store.put(object.value, object.expandable);
-            }
-            for event in build_scenario(Provider::Stripe, scenario, &options).expect("events") {
-                let event: Value = serde_json::from_slice(&event.body).expect("json");
-                let before = store.objects.len();
-                store.update(event["data"]["object"].clone());
-                assert_eq!(
-                    store.objects.len(),
-                    before,
-                    "the API knows every event's object"
-                );
-                store.update(event);
-            }
+            let objects = api_objects(Provider::Stripe, scenario, &options).expect("objects");
+            let events = build_scenario(Provider::Stripe, scenario, &options).expect("events");
+            let known = objects.len() + events.len();
+            let bodies: Vec<&[u8]> = events.iter().map(|event| event.body.as_slice()).collect();
+            store.add_chain(objects, &bodies);
+            assert_eq!(
+                store.objects.len(),
+                known,
+                "the API knows every event's object"
+            );
             let ids = store
                 .objects
                 .iter()
@@ -623,6 +674,64 @@ mod tests {
     }
 
     #[test]
+    fn knows_payments_refunds_and_disputes() {
+        let mut api = Fixture::new("refund", CURRENT);
+        let charge = api.ok("GET /v1/charges/{charge}?expand[]=refunds&expand[]=payment_intent");
+        assert_eq!(charge["refunded"], true);
+        assert_eq!(charge["payment_intent"]["status"], "succeeded");
+        assert_eq!(charge["refunds"]["data"].as_array().map(Vec::len), Some(2));
+        for list in [
+            "GET /v1/refunds?charge={charge}",
+            "GET /v1/refunds?payment_intent={payment_intent}",
+            "GET /v1/charges/{charge}/refunds",
+        ] {
+            assert_eq!(
+                api.ok(list)["data"].as_array().map(Vec::len),
+                Some(2),
+                "{list}"
+            );
+        }
+        let refund = api.ok("GET /v1/refunds/{refund}?expand[]=balance_transaction");
+        let settled = &refund["balance_transaction"]["amount"];
+        assert_eq!(
+            settled.as_i64(),
+            refund["amount"].as_i64().map(|amount| -amount)
+        );
+
+        // No event says that the charge is disputed, or that it was settled.
+        let mut api = Fixture::new("dispute-lost", CURRENT);
+        let dispute = api.ok("GET /v1/disputes/{dispute}?expand[]=charge.balance_transaction");
+        assert_eq!(dispute["status"], "lost");
+        assert_eq!(dispute["charge"]["disputed"], true);
+        assert_eq!(dispute["charge"]["balance_transaction"]["type"], "charge");
+    }
+
+    #[test]
+    fn a_saved_card_can_be_made_the_default() {
+        let mut api = Fixture::new("card-setup", CURRENT);
+        let intent = api.ok("GET /v1/setup_intents/{setup_intent}?expand[]=payment_method");
+        assert_eq!(intent["payment_method"]["card"]["last4"], "4242");
+        api.ok(
+            "POST /v1/customers/{customer}?invoice_settings%5Bdefault_payment_method%5D={payment_method}",
+        );
+        let customer =
+            api.ok("GET /v1/customers/{customer}?expand[]=invoice_settings.default_payment_method");
+        let default = &customer["invoice_settings"]["default_payment_method"];
+        assert_eq!(default["id"], json!(api.ids["payment_method"]));
+
+        let cards = "GET /v1/customers/{customer}/payment_methods?type=card";
+        assert_eq!(api.ok(cards)["data"].as_array().map(Vec::len), Some(1));
+        let detached = api.ok("POST /v1/payment_methods/{payment_method}/detach");
+        assert_eq!(detached["customer"], Value::Null);
+        assert_eq!(api.ok(cards)["data"], json!([]));
+        api.ok("POST /v1/payment_methods/{payment_method}/attach?customer={customer}");
+        assert_eq!(api.ok(cards)["data"].as_array().map(Vec::len), Some(1));
+        let unknown = "POST /v1/payment_methods/{payment_method}/attach?customer=cus_x";
+        let err = api.call(unknown).expect_err("unknown customer");
+        assert!(err.starts_with("404 No such customer: 'cus_x'"), "{err}");
+    }
+
+    #[test]
     fn refuses_what_it_cannot_answer_and_keeps_a_note() {
         let mut api = Fixture::new("subscription-lifecycle", CURRENT);
         for (request, expected) in [
@@ -648,6 +757,10 @@ mod tests {
                 "400 webhook-testkit's Stripe API cannot set",
             ),
             (
+                "POST /v1/customers/{customer}?invoice_settings%5Bnope%5D=x",
+                "400 webhook-testkit's Stripe API cannot set `invoice_settings[nope]`",
+            ),
+            (
                 "GET /v1/invoices/{invoice}?expand[]=nope",
                 "400 cannot expand nope",
             ),
@@ -659,13 +772,13 @@ mod tests {
             let err = api.call(request).expect_err(request);
             assert!(err.starts_with(expected), "{request}: {err}");
         }
-        assert_eq!(api.api.usage.requests, 11);
-        assert_eq!(api.api.usage.refused.len(), 11);
+        assert_eq!(api.api.usage.requests, 12);
+        assert_eq!(api.api.usage.refused.len(), 12);
 
         api.api.outage = true;
         let err = api.call("GET /v1/invoices/{invoice}").expect_err("outage");
         assert!(err.starts_with("500"), "{err}");
-        assert_eq!(api.api.usage.refused.len(), 11, "an outage is no gap");
+        assert_eq!(api.api.usage.refused.len(), 12, "an outage is no gap");
     }
 
     #[test]

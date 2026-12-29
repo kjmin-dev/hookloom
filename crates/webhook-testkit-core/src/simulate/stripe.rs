@@ -8,6 +8,7 @@ use std::str::FromStr;
 
 use serde_json::{Map, Value, json};
 
+mod payment;
 mod price;
 
 pub use price::{Billing, Interval, PriceType, StripePrice, StripeProduct};
@@ -34,6 +35,9 @@ const PRICE_AGE: i64 = 30 * DAY;
 fn price_type(scenario: &str) -> Option<PriceType> {
     match scenario {
         "subscription-lifecycle" | "payment-failure" => Some(PriceType::Recurring),
+        "one-time-payment" | "payment-retry" | "refund" | "dispute-lost" | "dispute-won" => {
+            Some(PriceType::OneTime)
+        }
         _ => None,
     }
 }
@@ -80,17 +84,19 @@ pub(super) fn chain(
     let price = price_type(scenario)
         .map(|kind| options.price(scenario, kind))
         .transpose()?;
-    let (events, mut objects) = match (scenario, price) {
+    let parts = match (scenario, price) {
         ("subscription-lifecycle", Some(price)) => {
-            subscription_lifecycle(ids, options, price, end_sec)
+            Some(subscription_lifecycle(ids, options, price, end_sec))
         }
-        ("payment-failure", Some(price)) => payment_failure(ids, options, price, end_sec),
-        _ => return Ok(None),
+        ("payment-failure", Some(price)) => Some(payment_failure(ids, options, price, end_sec)),
+        (_, price) => payment::chain(ids, scenario, options, price, end_sec),
     };
-    for object in &mut objects {
-        object.value = in_stripe_order(object.value.take());
-    }
-    Ok(Some((events, objects)))
+    Ok(parts.map(|(events, mut objects)| {
+        for object in &mut objects {
+            object.value = in_stripe_order(object.value.take());
+        }
+        (events, objects)
+    }))
 }
 
 /// customer → checkout → subscription → invoice created / finalized / paid → subscription active.
@@ -134,7 +140,7 @@ fn subscription_lifecycle(
     );
     let items = list(
         &format!("/v1/checkout/sessions/{}/line_items", chain.checkout),
-        &chain.checkout_line_item(),
+        &[chain.checkout_line_item()],
     );
     objects.push(ApiObject::new(
         chain.checkout_session(),
@@ -445,7 +451,7 @@ impl<'a> Chain<'a> {
         let payment = self.invoice_payment(paid);
         let payments = list(
             &format!("/v1/invoice_payments?invoice={}", self.invoice),
-            &payment,
+            std::slice::from_ref(&payment),
         );
         vec![
             ApiObject::plain(self.customer()),
@@ -644,7 +650,7 @@ impl<'a> Chain<'a> {
             "discounts": [],
             "ended_at": null,
             "invoice_settings": { "account_tax_ids": null, "issuer": { "type": "self" } },
-            "items": list(&format!("/v1/subscription_items?subscription={}", self.subscription), &item),
+            "items": list(&format!("/v1/subscription_items?subscription={}", self.subscription), &[item]),
             "latest_invoice": self.invoice,
             "livemode": false,
             "metadata": {},
@@ -831,7 +837,7 @@ impl<'a> Chain<'a> {
             "issuer": { "type": "self" },
             "last_finalization_error": null,
             "latest_revision": null,
-            "lines": list(&format!("/v1/invoices/{}/lines", self.invoice), &self.line_item()),
+            "lines": list(&format!("/v1/invoices/{}/lines", self.invoice), &[self.line_item()]),
             "livemode": false,
             "metadata": {},
             "next_payment_attempt": next_payment_attempt,
@@ -1091,7 +1097,7 @@ impl<'a> Chain<'a> {
             "name": "Jenny Rosen",
             "phone": null,
         });
-        self.add_since(BASIL, &mut details, json!({ "tax_id": null }));
+        self.add_since((2025, 4, 30), &mut details, json!({ "tax_id": null }));
         details
     }
 
@@ -1128,7 +1134,7 @@ impl<'a> Chain<'a> {
         });
         for (since, fields) in [
             (
-                ACACIA,
+                (2025, 1, 27),
                 json!({ "card": { "regulated_status": "unregulated" } }),
             ),
             ((2026, 2, 25), json!({ "customer_account": null })),
@@ -1233,11 +1239,15 @@ impl<'a> Chain<'a> {
                 "type": "issuer_declined",
             })
         };
-        self.add_since(
-            ACACIA,
-            &mut outcome,
-            json!({ "advice_code": null, "network_advice_code": null, "network_decline_code": null }),
-        );
+        for (since, fields) in [
+            (
+                (2024, 12, 18),
+                json!({ "network_advice_code": null, "network_decline_code": null }),
+            ),
+            ((2025, 1, 27), json!({ "advice_code": null })),
+        ] {
+            self.add_since(since, &mut outcome, fields);
+        }
         let mut charge = json!({
             "id": self.charge,
             "object": "charge",
@@ -1343,12 +1353,12 @@ struct InvoiceState {
     paid_at: Option<i64>,
 }
 
-fn list(url: &str, item: &Value) -> Value {
+fn list(url: &str, items: &[Value]) -> Value {
     json!({
         "object": "list",
-        "data": [item],
+        "data": items,
         "has_more": false,
-        "total_count": 1,
+        "total_count": items.len(),
         "url": url,
     })
 }
@@ -1483,9 +1493,9 @@ mod tests {
     #[test]
     fn a_chain_tells_one_story() {
         let options = StripeOptions::default();
-        for scenario in ["subscription-lifecycle", "payment-failure"] {
+        for scenario in super::super::scenarios_for(crate::Provider::Stripe) {
             let mut created = BTreeMap::new();
-            for event in events(&options, scenario) {
+            for event in events(&options, scenario.name) {
                 let object = &event["data"]["object"];
                 let first = created
                     .entry(object["id"].to_string())

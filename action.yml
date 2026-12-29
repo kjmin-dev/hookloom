@@ -35,6 +35,9 @@ inputs:
   set:
     description: Event fields to set, one [EVENT:]PATH=VALUE per line, e.g. checkout.session.completed:data.object.client_reference_id=user_1.
     default: ''
+  events:
+    description: Send only these events, one per line, as an endpoint gets only those it is registered for. A name may end in *. Defaults to all.
+    default: ''
   prices:
     description: JSON files with your own Stripe Price objects, one per line, relative to working-directory. At most one recurring and one one-time price.
     default: ''
@@ -59,6 +62,9 @@ inputs:
   prepare:
     description: Shell command that creates what the events refer to, such as the orders being paid. Runs before every check and reads the events and API objects as JSON from its standard input.
     default: ''
+  redeliver:
+    description: Set to true to send an event again that your handler rejected because it arrived too early, as the provider does.
+    default: 'false'
   skip:
     description: Checks to leave out, one per line (duplicate-storm, twin-events, api-outage, out-of-order, expired-timestamp, tampered-body, missing-signature).
     default: ''
@@ -126,6 +132,8 @@ runs:
         GATE_API_VERSION: ${{ inputs.api-version }}
         GATE_IDS: ${{ inputs.ids }}
         GATE_SET: ${{ inputs.set }}
+        GATE_EVENTS: ${{ inputs.events }}
+        GATE_REDELIVER: ${{ inputs.redeliver }}
         GATE_PRICES: ${{ inputs.prices }}
         GATE_AMOUNT: ${{ inputs.amount }}
         GATE_CURRENCY: ${{ inputs.currency }}

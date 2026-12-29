@@ -86,7 +86,7 @@ webhook-testkit simulate stripe subscription-lifecycle \
 webhook-testkit simulate --list
 ```
 
-한 체인의 이벤트들은 같은 고객·구독·주문·이슈 ID를 공유하고, 프로바이더 고유 메타데이터 헤더를 달며, 보내는 순간에 원본 바이트로 서명됩니다. 시나리오는 구독의 갱신·결제 실패·해지(Stripe, Paddle, Polar), 카드 결제·가상계좌·취소(토스페이먼츠, 포트원), 주문과 상품 변경(Shopify), 풀 리퀘스트(GitHub)를 다루고, Standard Webhooks, Clerk, Linear, ElevenLabs도 지원합니다. 2xx가 아닌 응답이 하나라도 있으면 종료 코드 `3`으로 끝납니다. `--dry-run`은 서명된 요청을 출력만 하고, `--seed`와 `--at`으로 바이트를 재현할 수 있으며, `--db webhook-testkit.db`로 기록하면 `chaos run`으로 다시 재전송할 수 있습니다. 자세한 내용은 [설계 문서](docs/design.md#7-offline-provider-simulation)에 있습니다.
+한 체인의 이벤트들은 같은 고객·구독·주문·이슈 ID를 공유하고, 프로바이더 고유 메타데이터 헤더를 달며, 보내는 순간에 원본 바이트로 서명됩니다. 시나리오는 구독의 갱신·결제 실패·해지(Stripe, Paddle, Polar), 일회성 결제·카드 등록·환불·분쟁(Stripe), 카드 결제·가상계좌·취소(토스페이먼츠, 포트원), 주문과 상품 변경(Shopify), 풀 리퀘스트(GitHub)를 다루고, Standard Webhooks, Clerk, Linear, ElevenLabs도 지원합니다. 2xx가 아닌 응답이 하나라도 있으면 종료 코드 `3`으로 끝납니다. `--dry-run`은 서명된 요청을 출력만 하고, `--seed`와 `--at`으로 바이트를 재현할 수 있으며, `--db webhook-testkit.db`로 기록하면 `chaos run`으로 다시 재전송할 수 있습니다. 자세한 내용은 [설계 문서](docs/design.md#7-offline-provider-simulation)에 있습니다.
 
 핸들러가 조회하는 사용자와 가격을 찾을 수 있도록 Stripe 이벤트를 내 백엔드에 맞춥니다.
 
@@ -143,8 +143,16 @@ prices: test/fixtures/price.json
 set: |
   checkout.session.completed:data.object.client_reference_id=user_1
   customer.subscription.*:data.object.metadata.userId=user_1
-fixtures: test/fixtures/refund.json
+fixtures: test/fixtures/recorded.json
+# 엔드포인트가 구독한 이벤트만 보냅니다.
+events: |
+  checkout.session.completed
+  customer.subscription.*
+  invoice.paid
+  charge.refunded
 ```
+
+보낼 체인은 `scenarios`로 고르고, 지정하지 않으면 그 프로바이더의 시나리오를 모두 보냅니다. 대상이 아직 도착하지 않은 이벤트를 핸들러가 일부러 거절한다면 `redeliver: true`를 지정합니다.
 
 대부분의 핸들러는 무슨 일이 있어도 `{"received":true}`로 답합니다. 핸들러가 저장한 내용을 출력하는 명령을 지정하면 응답 대신 그 내용을 비교합니다. 중복, 순서 변경, 한 변경에 대한 이벤트 두 개, 크래시 모두 순서대로 한 번 전달했을 때와 같은 데이터를 남겨야 합니다.
 

@@ -96,7 +96,7 @@ webhook-testkit simulate stripe subscription-lifecycle \
 webhook-testkit simulate --list
 ```
 
-Each chain shares its customer, subscription, order or issue IDs across events, carries the provider's own metadata headers, and is signed over the exact bytes when it is sent. Scenarios cover subscriptions with renewals, failed payments and cancellations (Stripe, Paddle, Polar), card payments, virtual accounts and refunds (Toss Payments, PortOne), orders and product changes (Shopify), pull requests (GitHub), and more for Standard Webhooks, Clerk, Linear and ElevenLabs. The command exits `3` if any delivery is not answered with a 2xx. `--dry-run` prints the signed requests, `--seed` and `--at` make the bytes reproducible, and `--db webhook-testkit.db` records the chain so `chaos run` can replay it. Details are in [docs/design.md](docs/design.md#7-offline-provider-simulation).
+Each chain shares its customer, subscription, order or issue IDs across events, carries the provider's own metadata headers, and is signed over the exact bytes when it is sent. Scenarios cover subscriptions with renewals, failed payments and cancellations (Stripe, Paddle, Polar), one-time payments, saved cards, refunds and disputes (Stripe), card payments, virtual accounts and refunds (Toss Payments, PortOne), orders and product changes (Shopify), pull requests (GitHub), and more for Standard Webhooks, Clerk, Linear and ElevenLabs. The command exits `3` if any delivery is not answered with a 2xx. `--dry-run` prints the signed requests, `--seed` and `--at` make the bytes reproducible, and `--db webhook-testkit.db` records the chain so `chaos run` can replay it. Details are in [docs/design.md](docs/design.md#7-offline-provider-simulation).
 
 Make Stripe events match your backend, so that it finds the user and the price it looks up:
 
@@ -153,8 +153,16 @@ prices: test/fixtures/price.json
 set: |
   checkout.session.completed:data.object.client_reference_id=user_1
   customer.subscription.*:data.object.metadata.userId=user_1
-fixtures: test/fixtures/refund.json
+fixtures: test/fixtures/recorded.json
+# Send only what your endpoint is registered for.
+events: |
+  checkout.session.completed
+  customer.subscription.*
+  invoice.paid
+  charge.refunded
 ```
+
+`scenarios` picks the chains to send; by default all of the provider's are. If your handler rejects an event on purpose until what it is about has arrived, set `redeliver: true`.
 
 Most handlers answer `{"received":true}` whatever happens. Give the gate a command that prints what yours stored, and it compares that instead: duplicates, reordering, two events for one change and crashes must all leave the same data as one delivery in order.
 
