@@ -8,7 +8,7 @@ use std::str::FromStr;
 
 use serde_json::{Map, Value, json};
 
-use super::{Ids, SimulateError, Spec, headers, spec};
+use super::{ApiObject, Ids, SimulateError, Spec, headers, spec};
 
 /// The API version events are rendered in unless `--api-version` names another one. Current SDKs
 /// for Go and .NET refuse an event whose release train differs from their own.
@@ -25,25 +25,6 @@ const ENDIVE: (u16, u8, u8) = (2026, 9, 30);
 const DAY: i64 = 86_400;
 const PERIOD: i64 = 30 * DAY;
 const UNIT_AMOUNT: i64 = 4_900;
-
-/// An object as `GET /v1/…` returns it, and the fields it has only when they are expanded.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ApiObject {
-    pub value: Value,
-    pub expandable: Map<String, Value>,
-}
-
-impl ApiObject {
-    fn new(value: Value, expandable: Value) -> Self {
-        Self {
-            value,
-            expandable: match expandable {
-                Value::Object(map) => map,
-                _ => Map::new(),
-            },
-        }
-    }
-}
 
 /// Everything the Stripe API knows about a chain once all its events have happened, including the
 /// objects that no event carries. `None` for an unknown scenario.
@@ -1333,7 +1314,7 @@ mod tests {
             seed: 7,
             end_sec: 1_764_590_000,
             stripe: options.clone(),
-            overrides: Vec::new(),
+            ..Default::default()
         };
         super::super::build_scenario(crate::Provider::Stripe, scenario, &options)
             .expect(scenario)

@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub mod simulate;
+mod time;
 
 const SHA256_BLOCK_SIZE: usize = 64;
 
@@ -70,15 +71,25 @@ pub enum Provider {
     /// Clerk delivers through Svix: Standard Webhooks signing with `svix-*` headers.
     Clerk,
     Linear,
+    /// Classic webhooks, with `X-Shopify-*` headers.
     Shopify,
+    /// Shopify's Events deliveries, with `Shopify-*` headers.
+    ShopifyEvents,
     #[serde(rename = "elevenlabs")]
     ElevenLabs,
+    /// Standard Webhooks, but secrets from before 8 September 2026 stand for another key.
+    Polar,
+    #[serde(rename = "portone")]
+    PortOne,
+    #[serde(rename = "tosspayments")]
+    TossPayments,
 }
 
 /// Where a provider's signed timestamp lives, which decides how a replay can be re-dated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignedTimestamp {
-    /// In a signature header (Stripe, Paddle, Standard Webhooks, Clerk, ElevenLabs).
+    /// In a header (Stripe, Paddle, Standard Webhooks, Clerk, ElevenLabs, Polar, PortOne, Toss
+    /// Payments).
     Header,
     /// In the signed body (Linear `webhookTimestamp`, milliseconds).
     Body,
@@ -87,7 +98,7 @@ pub enum SignedTimestamp {
 }
 
 impl Provider {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 12] = [
         Self::Stripe,
         Self::Paddle,
         Self::Github,
@@ -95,7 +106,11 @@ impl Provider {
         Self::Clerk,
         Self::Linear,
         Self::Shopify,
+        Self::ShopifyEvents,
         Self::ElevenLabs,
+        Self::Polar,
+        Self::PortOne,
+        Self::TossPayments,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -107,7 +122,11 @@ impl Provider {
             Self::Clerk => "clerk",
             Self::Linear => "linear",
             Self::Shopify => "shopify",
+            Self::ShopifyEvents => "shopify_events",
             Self::ElevenLabs => "elevenlabs",
+            Self::Polar => "polar",
+            Self::PortOne => "portone",
+            Self::TossPayments => "tosspayments",
         }
     }
 
@@ -120,7 +139,11 @@ impl Provider {
             "clerk" | "svix" => Some(Self::Clerk),
             "linear" => Some(Self::Linear),
             "shopify" => Some(Self::Shopify),
+            "shopify_events" => Some(Self::ShopifyEvents),
             "elevenlabs" | "eleven_labs" => Some(Self::ElevenLabs),
+            "polar" => Some(Self::Polar),
+            "portone" | "port_one" => Some(Self::PortOne),
+            "tosspayments" | "toss_payments" | "toss" => Some(Self::TossPayments),
             _ => None,
         }
     }
@@ -131,10 +154,22 @@ impl Provider {
             | Self::Paddle
             | Self::StandardWebhooks
             | Self::Clerk
-            | Self::ElevenLabs => SignedTimestamp::Header,
+            | Self::ElevenLabs
+            | Self::Polar
+            | Self::PortOne
+            | Self::TossPayments => SignedTimestamp::Header,
             Self::Linear => SignedTimestamp::Body,
-            Self::Github | Self::Shopify => SignedTimestamp::None,
+            Self::Github | Self::Shopify | Self::ShopifyEvents => SignedTimestamp::None,
         }
+    }
+
+    /// Whether the signature follows the Standard Webhooks specification, which covers a message
+    /// ID that the provider keeps when it sends the event again.
+    pub const fn is_standard_webhooks(self) -> bool {
+        matches!(
+            self,
+            Self::StandardWebhooks | Self::Clerk | Self::Polar | Self::PortOne
+        )
     }
 
     /// Headers that carry this provider's signature (and signed timestamp), replaced on re-signing.
@@ -143,30 +178,46 @@ impl Provider {
             Self::Stripe => &["stripe-signature"],
             Self::Paddle => &["paddle-signature"],
             Self::Github => &["x-hub-signature-256", "x-hub-signature"],
-            Self::StandardWebhooks => &["webhook-signature", "webhook-timestamp"],
+            Self::StandardWebhooks | Self::Polar | Self::PortOne => {
+                &["webhook-signature", "webhook-timestamp"]
+            }
             Self::Clerk => &["svix-signature", "svix-timestamp"],
             Self::Linear => &["linear-signature", "linear-timestamp"],
             Self::Shopify => &["x-shopify-hmac-sha256"],
+            Self::ShopifyEvents => &["shopify-hmac-sha256"],
             Self::ElevenLabs => &["elevenlabs-signature"],
+            Self::TossPayments => &[TOSS_SIGNATURE, TOSS_TIME],
         }
     }
 
-    /// Header with the ID a target dedupes deliveries on. `None` for Stripe, Paddle and `ElevenLabs`,
-    /// whose event identity is inside the signed body.
+    /// Header with the ID a target dedupes deliveries on. `None` for Stripe, Paddle, `ElevenLabs`
+    /// and Toss Payments, whose event identity is inside the signed body.
     pub const fn delivery_id_header(self) -> Option<&'static str> {
         match self {
             Self::Github => Some("x-github-delivery"),
-            Self::StandardWebhooks => Some("webhook-id"),
+            Self::StandardWebhooks | Self::Polar | Self::PortOne => Some("webhook-id"),
             Self::Clerk => Some("svix-id"),
             Self::Linear => Some("linear-delivery"),
             Self::Shopify => Some("x-shopify-webhook-id"),
-            Self::Stripe | Self::Paddle | Self::ElevenLabs => None,
+            Self::ShopifyEvents => Some("shopify-webhook-id"),
+            Self::Stripe | Self::Paddle | Self::ElevenLabs | Self::TossPayments => None,
         }
     }
 
     /// Infers the signing scheme from the signature header a delivery carries (case-insensitive).
+    /// PortOne documents no header of its own, so its deliveries look like any other Standard
+    /// Webhooks sender's.
     pub fn detect(headers: &BTreeMap<String, String>) -> Option<Self> {
         let has = |name: &str| headers.keys().any(|k| k.eq_ignore_ascii_case(name));
+        let from_polar = || {
+            has("webhook-api-version")
+                || headers.iter().any(|(name, value)| {
+                    name.eq_ignore_ascii_case("user-agent") && value.starts_with("polar.sh")
+                })
+        };
+        if has("webhook-signature") && from_polar() {
+            return Some(Self::Polar);
+        }
         [
             ("stripe-signature", Self::Stripe),
             ("paddle-signature", Self::Paddle),
@@ -175,7 +226,9 @@ impl Provider {
             ("webhook-signature", Self::StandardWebhooks),
             ("linear-signature", Self::Linear),
             ("x-shopify-hmac-sha256", Self::Shopify),
+            ("shopify-hmac-sha256", Self::ShopifyEvents),
             ("elevenlabs-signature", Self::ElevenLabs),
+            (TOSS_SIGNATURE, Self::TossPayments),
         ]
         .into_iter()
         .find_map(|(header, provider)| has(header).then_some(provider))
@@ -248,9 +301,45 @@ pub fn hex_decode(hex: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The HMAC key for a Standard Webhooks / Svix secret: the base64 text after an optional `whsec_`.
-fn svix_key(secret: &str) -> Result<Vec<u8>, TestkitError> {
-    Ok(BASE64.decode(secret.strip_prefix("whsec_").unwrap_or(secret))?)
+/// The HMAC keys a Standard Webhooks / Svix secret may stand for: the base64 text after an
+/// optional `whsec_`.
+///
+/// Polar has two schemes, and the secret does not show which one applies. Since 8 September 2026 a
+/// new `whsec_` secret is a Standard Webhooks one. Older ones, and the one `polar webhook listen`
+/// prints (32 hex digits, which happen to be valid base64), are used as UTF-8 text.
+fn svix_keys(provider: Provider, secret: &str) -> Result<Vec<Vec<u8>>, TestkitError> {
+    if !matches!(provider, Provider::Polar) {
+        let encoded = secret.strip_prefix("whsec_").unwrap_or(secret);
+        return Ok(vec![BASE64.decode(encoded)?]);
+    }
+    let mut keys = vec![secret.as_bytes().to_vec()];
+    if let Some(key) = secret
+        .strip_prefix("whsec_")
+        .and_then(|encoded| BASE64.decode(encoded).ok())
+    {
+        keys.insert(0, key);
+    }
+    Ok(keys)
+}
+
+/// The text a Standard Webhooks signature covers.
+fn svix_message(msg_id: &str, timestamp: &str, raw_body: &[u8]) -> Vec<u8> {
+    let mut signed = format!("{msg_id}.{timestamp}.").into_bytes();
+    signed.extend_from_slice(raw_body);
+    signed
+}
+
+const TOSS_SIGNATURE: &str = "tosspayments-webhook-signature";
+const TOSS_TIME: &str = "tosspayments-webhook-transmission-time";
+const TOSS_ID: &str = "tosspayments-webhook-transmission-id";
+
+/// The text a Toss Payments signature covers: the body, then the time of this transmission exactly
+/// as its header has it.
+fn toss_message(raw_body: &[u8], time: &str) -> Vec<u8> {
+    let mut signed = raw_body.to_vec();
+    signed.push(b':');
+    signed.extend_from_slice(time.as_bytes());
+    signed
 }
 
 /// Header prefix a Standard Webhooks style provider signs with: `svix-*` for Clerk (Svix's
@@ -268,6 +357,9 @@ const fn svix_prefix(provider: Provider) -> &'static str {
 /// Linear signs only the body and carries its timestamp inside it (`webhookTimestamp`); the
 /// `linear-timestamp` header set here mirrors `timestamp_sec` but is not signed. Use
 /// [`prepare_replay`] to re-date a Linear body.
+///
+/// A Polar `whsec_` secret is signed with under both of its possible keys, as Standard Webhooks
+/// allows: `v1,<current scheme> v1,<original scheme>`. A verifier accepts the one it knows.
 pub fn sign_webhook(
     provider: Provider,
     secret: &str,
@@ -300,16 +392,16 @@ pub fn sign_webhook(
             let mac = hex_encode(&hmac_sha256(secret.as_bytes(), raw_body));
             headers.insert("x-hub-signature-256".to_owned(), format!("sha256={mac}"));
         }
-        Provider::StandardWebhooks | Provider::Clerk => {
-            let key = svix_key(secret)?;
-            let mac = hmac_sha256(&key, &prefixed(format!("{msg_id}.{timestamp_sec}.")));
+        Provider::StandardWebhooks | Provider::Clerk | Provider::Polar | Provider::PortOne => {
+            let message = svix_message(msg_id, &timestamp_sec.to_string(), raw_body);
+            let signatures: Vec<String> = svix_keys(provider, secret)?
+                .iter()
+                .map(|key| format!("v1,{}", BASE64.encode(hmac_sha256(key, &message))))
+                .collect();
             let prefix = svix_prefix(provider);
             headers.insert(format!("{prefix}-id"), msg_id.to_owned());
             headers.insert(format!("{prefix}-timestamp"), timestamp_sec.to_string());
-            headers.insert(
-                format!("{prefix}-signature"),
-                format!("v1,{}", BASE64.encode(mac)),
-            );
+            headers.insert(format!("{prefix}-signature"), signatures.join(" "));
         }
         Provider::Linear => {
             let mac = hex_encode(&hmac_sha256(secret.as_bytes(), raw_body));
@@ -319,9 +411,19 @@ pub fn sign_webhook(
                 (timestamp_sec * 1_000).to_string(),
             );
         }
-        Provider::Shopify => {
+        Provider::Shopify | Provider::ShopifyEvents => {
             let mac = BASE64.encode(hmac_sha256(secret.as_bytes(), raw_body));
-            headers.insert("x-shopify-hmac-sha256".to_owned(), mac);
+            headers.insert(provider.signature_headers()[0].to_owned(), mac);
+        }
+        Provider::TossPayments => {
+            let time = time::iso8601_kst(timestamp_sec);
+            let mac = hmac_sha256(secret.as_bytes(), &toss_message(raw_body, &time));
+            headers.insert(
+                TOSS_SIGNATURE.to_owned(),
+                format!("v1:{}", BASE64.encode(mac)),
+            );
+            headers.insert(TOSS_TIME.to_owned(), time);
+            headers.insert(TOSS_ID.to_owned(), msg_id.to_owned());
         }
         Provider::ElevenLabs => {
             let mac = hmac_sha256(secret.as_bytes(), &prefixed(format!("{timestamp_sec}.")));
@@ -441,34 +543,32 @@ pub fn verify_webhook(
             }
             check_timestamp(timestamp_sec, now_sec, tolerance_sec)?;
             let expected = hmac_sha256(secret.as_bytes(), &prefixed(&format!("{ts_raw}.")));
-            if v1_hexes
-                .iter()
-                .filter_map(|hex| hex_decode(hex))
-                .any(|candidate| constant_time_eq(&expected, &candidate))
-            {
-                Ok(())
-            } else {
-                Err(TestkitError::SignatureMismatch)
-            }
+            check_any(
+                &[expected],
+                v1_hexes.iter().filter_map(|hex| hex_decode(hex)),
+            )
         }
         Provider::Paddle => {
             let sig_hdr = get_hdr("paddle-signature")?;
             let mut ts: Option<(&str, i64)> = None;
-            let mut h1_hex: Option<&str> = None;
+            // Paddle may send one `h1=` per active secret while a secret is being rotated.
+            let mut h1_hexes: Vec<&str> = Vec::new();
             for part in sig_hdr.split(';') {
                 if let Some(t) = part.trim().strip_prefix("ts=") {
                     ts = t.parse::<i64>().ok().map(|n| (t, n));
                 } else if let Some(h1) = part.trim().strip_prefix("h1=") {
-                    h1_hex.get_or_insert(h1);
+                    h1_hexes.push(h1);
                 }
             }
             let (ts_raw, timestamp_sec) = ts.ok_or(TestkitError::MalformedHeader("missing ts="))?;
-            let provided = hex_decode(h1_hex.ok_or(TestkitError::MalformedHeader("missing h1="))?)
-                .ok_or(TestkitError::MalformedHeader("invalid h1 hex"))?;
+            if h1_hexes.is_empty() {
+                return Err(TestkitError::MalformedHeader("missing h1="));
+            }
             check_timestamp(timestamp_sec, now_sec, tolerance_sec)?;
-            check_mac(
-                &hmac_sha256(secret.as_bytes(), &prefixed(&format!("{ts_raw}:"))),
-                &provided,
+            let expected = hmac_sha256(secret.as_bytes(), &prefixed(&format!("{ts_raw}:")));
+            check_any(
+                &[expected],
+                h1_hexes.iter().filter_map(|hex| hex_decode(hex)),
             )
         }
         Provider::Github => {
@@ -479,7 +579,7 @@ pub fn verify_webhook(
                 hex_decode(hex_part).ok_or(TestkitError::MalformedHeader("invalid sha256 hex"))?;
             check_mac(&hmac_sha256(secret.as_bytes(), raw_body), &provided)
         }
-        Provider::StandardWebhooks | Provider::Clerk => {
+        Provider::StandardWebhooks | Provider::Clerk | Provider::Polar | Provider::PortOne => {
             // Svix sends `svix-*` headers by default and `webhook-*` when white-labeled; the
             // Standard Webhooks spec uses `webhook-*`. Accept either, preferring the provider's own.
             let (first, second) = if matches!(provider, Provider::Clerk) {
@@ -500,20 +600,18 @@ pub fn verify_webhook(
                 .map_err(|_| TestkitError::MalformedHeader("invalid webhook-timestamp"))?;
             check_timestamp(timestamp_sec, now_sec, tolerance_sec)?;
 
-            let expected = hmac_sha256(
-                &svix_key(secret)?,
-                &prefixed(&format!("{msg_id}.{ts_str}.")),
-            );
-            let matched = sig_hdr
-                .split_whitespace()
-                .filter_map(|token| token.strip_prefix("v1,"))
-                .filter_map(|b64| BASE64.decode(b64).ok())
-                .any(|candidate| constant_time_eq(&expected, &candidate));
-            if matched {
-                Ok(())
-            } else {
-                Err(TestkitError::SignatureMismatch)
-            }
+            let message = svix_message(msg_id, ts_str, raw_body);
+            let expected: Vec<[u8; 32]> = svix_keys(provider, secret)?
+                .iter()
+                .map(|key| hmac_sha256(key, &message))
+                .collect();
+            check_any(
+                &expected,
+                sig_hdr
+                    .split_whitespace()
+                    .filter_map(|token| token.strip_prefix("v1,"))
+                    .filter_map(|b64| BASE64.decode(b64).ok()),
+            )
         }
         Provider::Linear => {
             let provided = hex_decode(get_hdr("linear-signature")?.trim()).ok_or(
@@ -540,9 +638,27 @@ pub fn verify_webhook(
             }
             Ok(())
         }
-        Provider::Shopify => {
-            let provided = BASE64.decode(get_hdr("x-shopify-hmac-sha256")?.trim())?;
+        Provider::Shopify | Provider::ShopifyEvents => {
+            let provided = BASE64.decode(get_hdr(provider.signature_headers()[0])?.trim())?;
             check_mac(&hmac_sha256(secret.as_bytes(), raw_body), &provided)
+        }
+        Provider::TossPayments => {
+            let sig_hdr = get_hdr(TOSS_SIGNATURE)?;
+            let time = get_hdr(TOSS_TIME)?;
+            let timestamp_sec = time::parse_iso8601(time).ok_or(TestkitError::MalformedHeader(
+                "transmission-time is not an ISO 8601 time",
+            ))?;
+            check_timestamp(timestamp_sec, now_sec, tolerance_sec)?;
+            check_any(
+                &[hmac_sha256(
+                    secret.as_bytes(),
+                    &toss_message(raw_body, time),
+                )],
+                sig_hdr
+                    .split(',')
+                    .filter_map(|part| part.trim().strip_prefix("v1:"))
+                    .filter_map(|b64| BASE64.decode(b64).ok()),
+            )
         }
         Provider::ElevenLabs => {
             let sig_hdr = get_hdr("elevenlabs-signature")?;
@@ -564,6 +680,25 @@ pub fn verify_webhook(
                 &provided,
             )
         }
+    }
+}
+
+/// Accepts a delivery when any of its signatures is one of the expected ones. Providers send
+/// several while a secret is being replaced.
+fn check_any(
+    expected: &[[u8; 32]],
+    provided: impl Iterator<Item = Vec<u8>>,
+) -> Result<(), TestkitError> {
+    let mut matched = false;
+    for candidate in provided {
+        for digest in expected {
+            matched |= constant_time_eq(digest, &candidate);
+        }
+    }
+    if matched {
+        Ok(())
+    } else {
+        Err(TestkitError::SignatureMismatch)
     }
 }
 
@@ -901,11 +1036,11 @@ impl CaptureRow {
 mod tests {
     use super::*;
 
+    const WHSEC: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+
     fn secret_for(provider: Provider) -> &'static str {
         match provider {
-            Provider::StandardWebhooks | Provider::Clerk => {
-                "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
-            }
+            Provider::StandardWebhooks | Provider::Clerk | Provider::PortOne => WHSEC,
             _ => "dev_secret_for_tests",
         }
     }
@@ -924,7 +1059,12 @@ mod tests {
                 sign_webhook(provider, secret, &raw_body, now, "msg_01jdx").expect("sign");
             verify_webhook(provider, secret, &headers, &raw_body, now + 30, 300)
                 .unwrap_or_else(|err| panic!("{provider:?}: valid signature failed: {err}"));
-            assert_eq!(Provider::detect(&headers), Some(provider), "{provider:?}");
+            // Polar is recognized by other headers it sends, PortOne by none.
+            let detected = match provider {
+                Provider::Polar | Provider::PortOne => Provider::StandardWebhooks,
+                other => other,
+            };
+            assert_eq!(Provider::detect(&headers), Some(detected), "{provider:?}");
 
             // Any 1-byte whitespace change in raw_body must fail verification.
             let mut tampered = raw_body.clone();
@@ -1055,6 +1195,107 @@ mod tests {
             eleven["elevenlabs-signature"],
             "t=1764590000,v0=3d4e7b35e07385a40e2cfcc0e73dd60f105b93e5dcd61cb95ecce5b5a1824db0"
         );
+    }
+
+    #[test]
+    fn polar_secrets_stand_for_the_key_their_scheme_gives_them() {
+        // Signed by the `standardwebhooks` npm package the way Polar's server calls it: with the
+        // secret itself, and with its base64 for the original scheme and for `polar webhook listen`.
+        const CURRENT: &str = "v1,CciNTNl0XmhSh9+g0lFqeU/H63FDRPwaYs4U0GO5xHk=";
+        const ORIGINAL: &str = "v1,7sm6sysEKy5U0FjlNdPTsjsodnxL9E9Z2TPle9o6sGo=";
+        const LISTEN: &str = "v1,ckXsrvNCPdLqrL+8s+1oHjwF1sdbQa8FDwwH3PIpDSQ=";
+        const LISTEN_SECRET: &str = "6f3c8ce2247c493a3ade20bea4484d64";
+        let body = br#"{"type":"order.paid","data":{"id":"1"}}"#;
+        let now = 1_764_590_000;
+        let verify = |provider: Provider, secret: &str, signature: &str| {
+            let headers = BTreeMap::from([
+                ("webhook-id".to_owned(), "evt_1".to_owned()),
+                ("webhook-timestamp".to_owned(), now.to_string()),
+                ("webhook-signature".to_owned(), signature.to_owned()),
+            ]);
+            verify_webhook(provider, secret, &headers, body, now, 300)
+        };
+        for (secret, signature) in [(WHSEC, CURRENT), (WHSEC, ORIGINAL), (LISTEN_SECRET, LISTEN)] {
+            verify(Provider::Polar, secret, signature).expect(signature);
+        }
+        // Another Standard Webhooks sender has only the current scheme.
+        verify(Provider::PortOne, WHSEC, CURRENT).expect("current scheme");
+        for (secret, signature) in [(WHSEC, ORIGINAL), (LISTEN_SECRET, LISTEN)] {
+            assert!(matches!(
+                verify(Provider::PortOne, secret, signature),
+                Err(TestkitError::SignatureMismatch)
+            ));
+        }
+
+        let sign = |secret: &str| {
+            let headers = sign_webhook(Provider::Polar, secret, body, now, "evt_1").expect("sign");
+            headers["webhook-signature"].clone()
+        };
+        assert_eq!(sign(WHSEC), format!("{CURRENT} {ORIGINAL}"));
+        assert_eq!(sign(LISTEN_SECRET), LISTEN);
+    }
+
+    #[test]
+    fn polar_is_recognized_by_the_headers_it_adds() {
+        let signed = |name: &str, value: &str| {
+            BTreeMap::from([
+                ("Webhook-Signature".to_owned(), "v1,x".to_owned()),
+                (name.to_owned(), value.to_owned()),
+            ])
+        };
+        for (name, value, expected) in [
+            ("Webhook-Api-Version", "2026-10", Provider::Polar),
+            // `polar webhook listen` sends no version.
+            ("User-Agent", "polar.sh webhooks", Provider::Polar),
+            (
+                "User-Agent",
+                "Svix-Webhooks/1.76.1",
+                Provider::StandardWebhooks,
+            ),
+        ] {
+            assert_eq!(Provider::detect(&signed(name, value)), Some(expected));
+        }
+    }
+
+    #[test]
+    fn toss_payments_signs_the_body_and_the_transmission_time() {
+        // The digest comes from Node's crypto over `{body}:{time}` with the key as UTF-8 text.
+        const SIGNATURE: &str = "v1:A1nqnJUvVPHmQ/Wy2OyJD5Tt93voG7tquwF0QJPm7cA=";
+        let secret = "a1b2c3d4".repeat(8);
+        let body = br#"{"eventType":"PAYMENT_STATUS_CHANGED"}"#;
+        let now = 1_725_506_361;
+        let headers =
+            sign_webhook(Provider::TossPayments, &secret, body, now, "whtrans_1").expect("sign");
+        assert_eq!(headers[TOSS_SIGNATURE], SIGNATURE);
+        assert_eq!(headers[TOSS_TIME], "2024-09-05T12:19:21+09:00");
+        assert_eq!(headers[TOSS_ID], "whtrans_1");
+
+        // Two signatures while the key is being replaced, as in the documentation.
+        let mut two = headers.clone();
+        two.insert(
+            TOSS_SIGNATURE.to_owned(),
+            format!("v1:{},{SIGNATURE}", BASE64.encode([0; 32])),
+        );
+        verify_webhook(Provider::TossPayments, &secret, &two, body, now, 300).expect("second v1");
+
+        let mut later = headers;
+        later.insert(TOSS_TIME.to_owned(), "2024-09-05T12:19:22+09:00".to_owned());
+        assert!(matches!(
+            verify_webhook(Provider::TossPayments, &secret, &later, body, now, 300),
+            Err(TestkitError::SignatureMismatch)
+        ));
+    }
+
+    #[test]
+    fn paddle_accepts_any_h1_while_a_secret_is_rotated() {
+        let body = br#"{"event_id":"evt_1"}"#;
+        let new = sign_webhook(Provider::Paddle, "new", body, 1_000, "").expect("sign");
+        let new_h1 = new["paddle-signature"].split(";h1=").nth(1).expect("h1");
+        let rotated = BTreeMap::from([(
+            "paddle-signature".to_owned(),
+            format!("ts=1000;h1={};h1={new_h1}", "00".repeat(32)),
+        )]);
+        verify_webhook(Provider::Paddle, "new", &rotated, body, 1_000, 5).expect("second h1");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 Test webhook handlers locally and in CI: capture real deliveries, send signed simulated ones, and find out what a handler does with duplicates, reordering, forgeries and crashes.
 
-Supports Stripe, Paddle, GitHub, Standard Webhooks, Clerk (Svix), Linear, Shopify and ElevenLabs signatures.
+Supports Stripe, Paddle, Polar, Toss Payments, PortOne, Shopify, GitHub, Standard Webhooks, Clerk (Svix), Linear and ElevenLabs.
 
 ```sh
 cargo install webhook-testkit
@@ -48,7 +48,7 @@ The same gate is available as a GitHub Action:
     provider: stripe
 ```
 
-The [project README](https://github.com/kjmin-dev/webhook-testkit#readme) covers matching events to your Stripe API version and data, comparing what a handler stored, the Stripe API stand-in, and receiving real webhooks through your own Cloudflare relay. Checks, options and exit codes are specified in the [design document](https://github.com/kjmin-dev/webhook-testkit/blob/main/docs/design.md).
+The [project README](https://github.com/kjmin-dev/webhook-testkit#readme) covers matching events to your Stripe API version and data, comparing what a handler stored, the stand-ins for the Stripe, Toss Payments and PortOne APIs, and receiving real webhooks through your own Cloudflare relay. Checks, options and exit codes are specified in the [design document](https://github.com/kjmin-dev/webhook-testkit/blob/main/docs/design.md).
 
 ## License
 

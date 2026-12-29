@@ -57,6 +57,17 @@ fn event_key(provider: Provider, headers: &BTreeMap<String, String>, event: &Val
         .and_then(|name| headers.get(name).cloned())
         .or_else(|| event["id"].as_str().map(str::to_owned))
         .or_else(|| event["event_id"].as_str().map(str::to_owned))
+        .or_else(|| event["eventId"].as_str().map(str::to_owned))
+        // Toss Payments names no payment event: what changed, and to what, is the key.
+        .or_else(|| {
+            let payment = event.get("data").unwrap_or(event);
+            Some(format!(
+                "{}:{}:{}",
+                event["createdAt"].as_str()?,
+                payment["status"],
+                payment["transactionKey"]
+            ))
+        })
         .unwrap_or_else(|| format!("{}:{}", event["type"], event["data"]["conversation_id"]))
 }
 
@@ -115,7 +126,11 @@ async fn handle(fixture: &str, state: &State, req: Request<Incoming>) -> Respons
     }
 
     let event: Value = serde_json::from_slice(&raw).expect("json");
-    let key = event_key(provider, &headers, &event);
+    let key = match headers.get("tosspayments-webhook-transmission-id") {
+        // A mistake the name of the header invites: it is new for every retry.
+        Some(id) if fixture == "dedupes-transmissions" => id.clone(),
+        _ => event_key(provider, &headers, &event),
+    };
     let object = &event["data"]["object"];
     if fixture == "needs-customer-first" {
         let customer = object["customer"].as_str().or(object["id"].as_str());
@@ -135,6 +150,12 @@ async fn handle(fixture: &str, state: &State, req: Request<Incoming>) -> Respons
         && object["client_reference_id"] != "user_1"
     {
         return reply(StatusCode::INTERNAL_SERVER_ERROR, "no such user".to_owned());
+    }
+    if fixture == "payment" {
+        return match handle_payment(provider, &event).await {
+            Ok(()) => reply(StatusCode::OK, "{\"ok\":true}".to_owned()),
+            Err(reason) => reply(StatusCode::INTERNAL_SERVER_ERROR, reason),
+        };
     }
     if fixture.starts_with("store") {
         return handle_stored(fixture, state, &event).await;
@@ -216,12 +237,12 @@ async fn handle(fixture: &str, state: &State, req: Request<Incoming>) -> Respons
     }
 }
 
-/// `GET` from the Stripe API the gate names, as an SDK would.
-async fn fetch(path: &str) -> Result<Value, String> {
-    let base = std::env::var("STRIPE_API_BASE").map_err(|_| "no API base".to_owned())?;
+/// `GET` from the API the gate names in `env`, as an SDK would.
+async fn fetch(env: &str, authorization: &str, path: &str) -> Result<Value, String> {
+    let base = std::env::var(env).map_err(|_| "no API base".to_owned())?;
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
     let request = Request::get(format!("{base}{path}"))
-        .header("authorization", "Bearer sk_test_x")
+        .header("authorization", authorization)
         .body(Full::default())
         .expect("request");
     let response = client
@@ -235,9 +256,44 @@ async fn fetch(path: &str) -> Result<Value, String> {
         .await
         .map_err(|err| err.to_string())?;
     if status != StatusCode::OK {
-        return Err(format!("Stripe API: {status}"));
+        return Err(format!("{env}: {status}"));
     }
     serde_json::from_slice(&body.to_bytes()).map_err(|err| err.to_string())
+}
+
+/// The handler the documentation of Toss Payments and PortOne describes: finds its own order, looks
+/// the payment up, compares the amounts, and keeps what the payment is now.
+async fn handle_payment(provider: Provider, event: &Value) -> Result<(), String> {
+    let store = std::path::PathBuf::from(std::env::var("FIXTURE_STORE").expect("store"));
+    let id = ["/data/orderId", "/orderId", "/data/paymentId"]
+        .iter()
+        .find_map(|pointer| event.pointer(pointer)?.as_str())
+        .ok_or("the event names no order")?;
+    let amount = |payment: &Value| {
+        let total = payment.pointer("/amount/total");
+        total.or_else(|| payment.get("totalAmount")).cloned()
+    };
+    let orders = std::fs::read_to_string(store.join("orders")).unwrap_or_default();
+    let ordered = orders
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .flat_map(|chains| chains.as_array().cloned().unwrap_or_default())
+        .flat_map(|chain| chain["objects"].as_array().cloned().unwrap_or_default())
+        .find(|order| order["orderId"] == id || order["id"] == id)
+        .ok_or("no such order")?;
+    let payment = if provider == Provider::PortOne {
+        let path = format!("/payments/{id}");
+        fetch("PORTONE_API_BASE", "PortOne secret", &path).await?
+    } else {
+        // `test_sk_x:`
+        let path = format!("/v1/payments/orders/{id}");
+        fetch("TOSSPAYMENTS_API_BASE", "Basic dGVzdF9za194Og==", &path).await?
+    };
+    if amount(&payment) != amount(&ordered) {
+        return Err("the amounts differ".to_owned());
+    }
+    let line = format!("order {id} {}\n", payment["status"]);
+    std::fs::write(store.join(format!("paid-{id}")), line).map_err(|err| err.to_string())
 }
 
 /// Handlers that keep subscriptions and credits on disk, one file per fact, as a database would.
@@ -264,7 +320,8 @@ async fn handle_stored(fixture: &str, state: &State, event: &Value) -> Response<
                 return accepted();
             }
         }
-        object = match fetch(&format!("/v1/subscriptions/{id}")).await {
+        let path = format!("/v1/subscriptions/{id}");
+        object = match fetch("STRIPE_API_BASE", "Bearer sk_test_x", &path).await {
             Ok(object) => object,
             Err(reason) => return reply(StatusCode::INTERNAL_SERVER_ERROR, reason),
         };
@@ -468,7 +525,10 @@ fn a_correct_handler_passes_for_every_provider() {
         assert_eq!(run.code, Some(0), "{name}: {}\n{}", run.report, run.stderr);
         assert_eq!(run.report["passed"], true, "{name}");
         assert_eq!(run.report["secret_source"], "built-in test secret");
-        let expired = if matches!(provider, Provider::Github | Provider::Shopify) {
+        let expired = if matches!(
+            provider,
+            Provider::Github | Provider::Shopify | Provider::ShopifyEvents
+        ) {
             "skipped"
         } else {
             "passed"
@@ -683,11 +743,7 @@ fn a_handler_that_fetches_from_stripe_is_tested_against_a_stand_in() {
 
     let without = without.join().expect("gate thread");
     assert_eq!(without.failed(), ["baseline"], "{}", without.stderr);
-    assert!(
-        without.stderr.contains("(--stripe-api)"),
-        "{}",
-        without.stderr
-    );
+    assert!(without.stderr.contains("(--api)"), "{}", without.stderr);
 
     let correct = correct.join().expect("gate thread");
     assert_eq!(correct.code, Some(0), "{}", correct.stderr);
@@ -715,6 +771,91 @@ fn a_handler_that_fetches_from_stripe_is_tested_against_a_stand_in() {
         "{}",
         unused.stderr
     );
+}
+
+/// Runs a gate for a payment gateway, whose handler needs an order in the database and an API to
+/// look the payment up.
+fn run_payment(provider: Provider, prepare: Option<&str>, extra: &[&str]) -> Run {
+    let store = tempfile::tempdir().expect("tempdir");
+    let port = free_port();
+    let mut gate = gate_command(&server_command("payment", port), provider, port);
+    gate.env("FIXTURE_STORE", store.path())
+        .args([
+            "--state",
+            r#"cat "$FIXTURE_STORE"/paid-* 2>/dev/null; true"#,
+        ])
+        .args(["--scenario", "payment-cancellation"])
+        .args(["--scenario", "virtual-account"])
+        .args(
+            prepare
+                .map(|command| ["--prepare", command])
+                .iter()
+                .flatten(),
+        )
+        .args(extra);
+    finish(gate)
+}
+
+#[test]
+fn a_payment_handler_finds_its_order_and_the_payment() {
+    const PREPARE: &str = r#"(cat; echo) >> "$FIXTURE_STORE/orders""#;
+    let spawn = |provider, prepare, extra: &'static [&'static str]| {
+        std::thread::spawn(move || run_payment(provider, prepare, extra))
+    };
+    let correct = [Provider::TossPayments, Provider::PortOne].map(|provider| {
+        let extra = &["--api", "--amount", "42000"];
+        (provider, spawn(provider, Some(PREPARE), extra))
+    });
+    let no_order = spawn(Provider::PortOne, None, &["--api"]);
+    let no_api = spawn(Provider::TossPayments, Some(PREPARE), &[]);
+    let broken = spawn(
+        Provider::TossPayments,
+        Some("echo no database >&2; exit 7"),
+        &["--api"],
+    );
+
+    for (provider, run) in correct {
+        let name = provider.as_str();
+        let run = run.join().expect("gate thread");
+        assert_eq!(run.code, Some(0), "{name}: {}", run.stderr);
+        let api = format!("{name}-api");
+        for check in ["duplicate-storm", "out-of-order", "api-outage", &api] {
+            assert_eq!(run.check(check)["status"], "passed", "{name} {check}");
+        }
+        assert_eq!(run.check(&api)["warnings"], serde_json::json!([]));
+    }
+    let no_order = no_order.join().expect("gate thread");
+    assert_eq!(no_order.failed(), ["baseline"], "{}", no_order.stderr);
+    assert!(
+        no_order.stderr.contains("(--prepare)"),
+        "{}",
+        no_order.stderr
+    );
+    let no_api = no_api.join().expect("gate thread");
+    assert_eq!(no_api.failed(), ["baseline"], "{}", no_api.stderr);
+    assert!(
+        no_api.stderr.contains("Toss Payments") && no_api.stderr.contains("(--api)"),
+        "{}",
+        no_api.stderr
+    );
+    let broken = broken.join().expect("gate thread");
+    assert_eq!(broken.code, Some(1), "{}", broken.stderr);
+    assert!(broken.stderr.contains("no database"), "{}", broken.stderr);
+}
+
+/// Toss Payments sends every retry with a new transmission ID.
+#[test]
+fn deduping_on_the_transmission_id_is_caught() {
+    let port = free_port();
+    let mut gate = gate_command(
+        &server_command("dedupes-transmissions", port),
+        Provider::TossPayments,
+        port,
+    );
+    gate.args(["--scenario", "card-payment"]);
+    let run = finish(gate);
+    assert_eq!(run.code, Some(3), "{}", run.stderr);
+    assert_eq!(run.failed(), ["duplicate-storm"], "{}", run.stderr);
 }
 
 #[test]

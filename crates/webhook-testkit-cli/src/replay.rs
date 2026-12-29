@@ -174,11 +174,12 @@ fn replay_target(
     Ok(resolve_target(&target, captured_path))
 }
 
-/// A delivery ID in the provider's own shape: `msg_…` for Svix-style IDs, otherwise a UUID.
+/// A delivery ID in the provider's own shape: `msg_…` for Svix-style IDs, otherwise a UUID, as
+/// Polar uses.
 fn fresh_delivery_id(provider: Provider, now_ms: i64) -> String {
     let digest = Sha256::digest(new_delivery_id(now_ms).as_bytes());
     let hex = hex_encode(&digest);
-    if matches!(provider, Provider::StandardWebhooks | Provider::Clerk) {
+    if provider.is_standard_webhooks() && provider != Provider::Polar {
         return format!("msg_{}", &hex[..27]);
     }
     format!(
@@ -198,7 +199,7 @@ fn set_delivery_id(headers: &mut BTreeMap<String, String>, provider: Provider, n
     // Svix sends `webhook-id` when white-labeled; drop both spellings so only one ID remains.
     let is_id_header = |name: &str| {
         name.eq_ignore_ascii_case(default_name)
-            || (matches!(provider, Provider::Clerk | Provider::StandardWebhooks)
+            || (provider.is_standard_webhooks()
                 && (name.eq_ignore_ascii_case("svix-id")
                     || name.eq_ignore_ascii_case("webhook-id")))
     };
@@ -325,7 +326,7 @@ mod tests {
 
     fn secret_for(provider: Provider) -> &'static str {
         match provider {
-            Provider::StandardWebhooks | Provider::Clerk => SVIX_SECRET,
+            Provider::StandardWebhooks | Provider::Clerk | Provider::PortOne => SVIX_SECRET,
             _ => "dev_secret",
         }
     }
