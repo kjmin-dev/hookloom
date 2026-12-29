@@ -418,7 +418,7 @@ impl SimulatedDataArgs {
 enum ChaosModeArg {
     /// Fire `--copies` identical copies of each event at once.
     DuplicateStorm,
-    /// Deliver the events once each in a seeded shuffled order, 15 ms apart.
+    /// Deliver the events once each in a seeded shuffled order, each after the previous answer.
     OutOfOrder,
     /// Re-sign each event with a timestamp `--rewind-sec` in the past.
     ExpiredTimestamp,
@@ -449,7 +449,7 @@ impl ChaosPlanArgs {
             ChaosModeArg::DuplicateStorm => ChaosMode::DuplicateStorm {
                 copies: self.copies,
             },
-            ChaosModeArg::OutOfOrder => ChaosMode::OutOfOrderBurst,
+            ChaosModeArg::OutOfOrder => ChaosMode::OutOfOrder,
             ChaosModeArg::ExpiredTimestamp => ChaosMode::ExpiredTimestampReplay {
                 rewind_sec: self.rewind_sec,
             },

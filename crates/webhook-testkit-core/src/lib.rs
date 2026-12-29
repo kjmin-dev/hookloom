@@ -720,10 +720,21 @@ fn check_timestamp(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChaosMode {
-    DuplicateStorm { copies: u32 },
+    DuplicateStorm {
+        copies: u32,
+    },
+    /// Each event once in a seeded order, each after the previous one was answered. The sender has
+    /// to wait for the answers: after a fixed delay, a request can still be handled before the one
+    /// that was sent ahead of it.
+    OutOfOrder,
+    /// The same order, but 15 ms apart, so that events overlap in a handler that takes longer.
     OutOfOrderBurst,
-    ExpiredTimestampReplay { rewind_sec: u64 },
-    LatencyJitter { max_delay_ms: u32 },
+    ExpiredTimestampReplay {
+        rewind_sec: u64,
+    },
+    LatencyJitter {
+        max_delay_ms: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -757,7 +768,12 @@ pub fn build_chaos_schedule(
                 }
             }
         }
-        ChaosMode::OutOfOrderBurst => {
+        ChaosMode::OutOfOrder | ChaosMode::OutOfOrderBurst => {
+            let gap_ms = if mode == ChaosMode::OutOfOrderBurst {
+                15
+            } else {
+                0
+            };
             let mut indices: Vec<usize> = (0..event_ids.len()).collect();
             let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
             for i in (1..indices.len()).rev() {
@@ -771,7 +787,7 @@ pub fn build_chaos_schedule(
                 out.push(ScheduledDelivery {
                     delivery_index: pos as u32,
                     source_event_id: event_ids[idx].clone(),
-                    offset_ms: (pos as u32) * 15,
+                    offset_ms: (pos as u32) * gap_ms,
                     timestamp_override_sec: None,
                     concurrent_group: pos as u32,
                 });
@@ -1342,6 +1358,13 @@ mod tests {
         let s2 = build_chaos_schedule(&ids, ChaosMode::OutOfOrderBurst, 1_000, 42);
         assert_eq!(s1, s2);
         assert_eq!(s1.len(), 3);
+        // A seed means the same order whether or not the sender waits for the answers.
+        let waiting = build_chaos_schedule(&ids, ChaosMode::OutOfOrder, 1_000, 42);
+        for (burst, waiting) in s1.iter().zip(&waiting) {
+            assert_eq!(burst.source_event_id, waiting.source_event_id);
+            assert_eq!(burst.concurrent_group, waiting.concurrent_group);
+            assert_eq!(waiting.offset_ms, 0);
+        }
 
         let mut store = CaptureStore::open_in_memory().expect("open");
         let exact_bytes = b"{\n  \"unformatted\" : true \n}".to_vec();
