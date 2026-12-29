@@ -175,7 +175,11 @@ export type SuiteProvider =
   | 'clerk'
   | 'linear'
   | 'shopify'
+  | 'shopify_events'
   | 'elevenlabs'
+  | 'polar'
+  | 'portone'
+  | 'tosspayments'
   | 'unknown';
 
 export interface VitestSuiteOptions {
@@ -196,8 +200,10 @@ interface Signing {
 const hmac = (key: string, message: string, encoding: 'hex' | 'base64') =>
   `createHmac('sha256', ${key}).update(${message}).digest('${encoding}')`;
 
+const MESSAGE_ID = `const id = \`msg_\${createHash('sha256').update(rawBody).digest('hex').slice(0, 24)}\`;`;
+
 const svix = (prefix: 'svix' | 'webhook'): Signing => ({
-  sign: `  const id = \`msg_\${createHash('sha256').update(rawBody).digest('hex').slice(0, 24)}\`;
+  sign: `  ${MESSAGE_ID}
   const key = Buffer.from(SECRET.replace(/^whsec_/, ''), 'base64');
   const mac = ${hmac('key', '`${id}.${timestampSec}.${rawBody}`', 'base64')};
   return {
@@ -234,15 +240,49 @@ const SIGNING: Readonly<Record<Exclude<SuiteProvider, 'unknown'>, Signing>> = {
     sign: `  return { 'x-shopify-hmac-sha256': ${hmac('SECRET', 'rawBody', 'base64')} };`,
     expires: false,
   },
+  shopify_events: {
+    sign: `  return { 'shopify-hmac-sha256': ${hmac('SECRET', 'rawBody', 'base64')} };`,
+    expires: false,
+  },
   elevenlabs: {
     sign: `  const mac = ${hmac('SECRET', '`${timestampSec}.${rawBody}`', 'hex')};
   return { 'elevenlabs-signature': \`t=\${timestampSec},v0=\${mac}\` };`,
     expires: true,
   },
+  // Polar's first secrets are used as text, prefix included. Nothing in a secret tells which it is,
+  // so there is a signature for each reading, which is what Standard Webhooks allows during a
+  // rotation. Without the prefix it is the secret of `polar webhook listen`, which is text too.
+  polar: {
+    sign: `  ${MESSAGE_ID}
+  const keys = SECRET.startsWith('whsec_')
+    ? [Buffer.from(SECRET.slice(6), 'base64'), SECRET]
+    : [SECRET];
+  const macs = keys.map((key) => ${hmac('key', '`${id}.${timestampSec}.${rawBody}`', 'base64')});
+  return {
+    'webhook-id': id,
+    'webhook-timestamp': String(timestampSec),
+    'webhook-signature': macs.map((mac) => \`v1,\${mac}\`).join(' '),
+  };`,
+    expires: true,
+  },
+  portone: svix('webhook'),
+  tosspayments: {
+    sign: `  const koreanTime = new Date((timestampSec + 9 * 3600) * 1000).toISOString();
+  const time = \`\${koreanTime.slice(0, 19)}+09:00\`;
+  const mac = ${hmac('SECRET', '`${rawBody}:${time}`', 'base64')};
+  return {
+    // New for every attempt, so it does not identify the event.
+    'tosspayments-webhook-transmission-id': \`whtrans_\${randomUUID().replaceAll('-', '')}\`,
+    'tosspayments-webhook-transmission-time': time,
+    'tosspayments-webhook-signature': \`v1:\${mac}\`,
+  };`,
+    expires: true,
+  },
 };
 
-const EVENT_HEADER = /^(?:content-type|x-github-.+|x-shopify-.+|linear-.+)$/;
-const SIGNATURE_HEADER = /(?:signature|hmac|timestamp)/;
+const EVENT_HEADER =
+  /^(?:content-type|x-github-.+|(?:x-)?shopify-.+|linear-.+|tosspayments-.+|webhook-api-version)$/;
+const SIGNATURE_HEADER = /(?:signature|hmac|timestamp|transmission-(?:id|time))/;
 
 function eventHeaders(headers: Readonly<Record<string, string>>): Record<string, string> {
   const kept = Object.entries(headers)
@@ -258,7 +298,9 @@ function eventHeaders(headers: Readonly<Record<string, string>>): Record<string,
  */
 export function generateVitestIdempotencySuite(options: VitestSuiteOptions): string {
   const signing = options.provider === 'unknown' ? null : SIGNING[options.provider];
-  const hashes = signing?.sign.includes('createHash(') ? 'createHash, createHmac' : 'createHmac';
+  const cryptoImports = ['createHash', 'createHmac', 'randomUUID']
+    .filter((name) => signing?.sign.includes(`${name}(`))
+    .join(', ');
   const title = JSON.stringify(`${options.provider} webhook handler: ${options.eventName}`);
   // Linear signs a time inside the body, so a delivery is dated there before it is signed.
   const dated =
@@ -306,7 +348,7 @@ ${
 
   return `// Start your server, then run this with ${signing ? 'WEBHOOK_URL and WEBHOOK_SECRET' : 'WEBHOOK_URL'} set, e.g.
 // WEBHOOK_URL=http://localhost:3000/webhooks/${options.provider}
-${signing ? `import { ${hashes} } from 'node:crypto';\n` : ''}import { beforeAll, describe, expect, it } from 'vitest';
+${signing ? `import { ${cryptoImports} } from 'node:crypto';\n` : ''}import { beforeAll, describe, expect, it } from 'vitest';
 
 const URL = process.env.WEBHOOK_URL ?? '';
 const RAW_BODY = ${JSON.stringify(options.sampleRawBody)};

@@ -55,6 +55,9 @@ const ID_HEADERS: Partial<Record<ProviderName, string>> = {
   clerk: 'svix-id',
   linear: 'linear-delivery',
   shopify: 'x-shopify-webhook-id',
+  shopify_events: 'shopify-webhook-id',
+  polar: 'webhook-id',
+  portone: 'webhook-id',
 };
 
 export function deliveryIdHeader(provider: ProviderName): string | null {

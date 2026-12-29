@@ -18,7 +18,11 @@ const PROVIDERS: readonly SuiteProvider[] = [
   'clerk',
   'linear',
   'shopify',
+  'shopify_events',
   'elevenlabs',
+  'polar',
+  'portone',
+  'tosspayments',
   'unknown',
 ];
 
@@ -54,6 +58,25 @@ function claim(provider: string, headers: IncomingHttpHeaders, raw: string) {
       };
     case 'shopify':
       return { given: base64(header('x-shopify-hmac-sha256')), expected: mac(SECRET, raw) };
+    case 'shopify_events':
+      return { given: base64(header('shopify-hmac-sha256')), expected: mac(SECRET, raw) };
+    case 'tosspayments': {
+      const time = header('tosspayments-webhook-transmission-time');
+      return {
+        given: base64(header('tosspayments-webhook-signature').replace('v1:', '')),
+        expected: mac(SECRET, `${raw}:${time}`),
+        at: Date.parse(time) / 1000,
+      };
+    }
+    // A handler that has only one of the two keys, here the original scheme's.
+    case 'polar': {
+      const time = header('webhook-timestamp');
+      return {
+        given: base64(header('webhook-signature').split(' ')[1]?.replace('v1,', '')),
+        expected: mac(SECRET, `${header('webhook-id')}.${time}.${raw}`),
+        at: Number(time),
+      };
+    }
     case 'linear':
       return {
         given: hex(header('linear-signature')),
@@ -163,13 +186,39 @@ const ONCE = 'takes effect once, however often it is delivered';
 const withStatus = (name: string, status: string) =>
   [...(results.get(name) ?? [])].filter(([, s]) => s === status).map(([title]) => title);
 
+describe('the headers of a generated suite', () => {
+  it('are those that describe the event, not those of one delivery', () => {
+    const suite = generateVitestIdempotencySuite({
+      provider: 'tosspayments',
+      eventName: 'PAYMENT_STATUS_CHANGED',
+      sampleRawBody: '{}',
+      headers: {
+        'Tosspayments-Webhook-Transmission-Retried-Count': '0',
+        'Tosspayments-Webhook-Transmission-Id': 'whtrans_captured',
+        'Tosspayments-Webhook-Transmission-Time': '2024-09-05T12:19:21+09:00',
+        'Webhook-Api-Version': '2026-10',
+        'Shopify-Topic': 'Product',
+        'Shopify-Hmac-Sha256': 'captured',
+        Cookie: 'session',
+      },
+    });
+    const kept = /const EVENT_HEADERS = (\{.*?\});/s.exec(suite)?.[1] ?? '';
+    expect(JSON.parse(kept)).toEqual({
+      'content-type': 'application/json',
+      'tosspayments-webhook-transmission-retried-count': '0',
+      'webhook-api-version': '2026-10',
+      'shopify-topic': 'Product',
+    });
+  });
+});
+
 describe('generated Vitest suites, run against a server', () => {
   it.each(PROVIDERS)('passes a handler that verifies %s signatures', (provider) => {
     expect(withStatus(provider, 'failed')).toEqual([]);
     // An unfinished check must not look like a passed one.
     expect(withStatus(provider, 'skipped')).toEqual([ONCE]);
     const unsigned = provider === 'unknown';
-    const undated = provider === 'github' || provider === 'shopify';
+    const undated = ['github', 'shopify', 'shopify_events'].includes(provider);
     expect(withStatus(provider, 'passed')).toHaveLength(unsigned ? 2 : undated ? 4 : 5);
   });
 
