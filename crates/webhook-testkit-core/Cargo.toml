@@ -1,6 +1,6 @@
 [package]
 name = "webhook-testkit-core"
-description = "Constant-time webhook HMAC verifiers, SQLite raw-byte capture vault, tunnel protocol, and idempotency chaos planner."
+description = "Constant-time webhook HMAC verifiers, simulated provider events, tunnel protocol, idempotency chaos planner, and an optional SQLite capture vault."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,9 +13,16 @@ categories = ["development-tools::testing", "web-programming"]
 [lints]
 workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# `CaptureStore`. Off by default: it builds SQLite, which no test of a webhook handler needs.
+capture-store = ["dep:rusqlite"]
+
 [dependencies]
 base64.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

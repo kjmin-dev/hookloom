@@ -31,8 +31,7 @@ use webhook_testkit_core::simulate::{
     build_scenario, check_overrides,
 };
 use webhook_testkit_core::{
-    CaptureStore, CapturedDelivery, ChaosMode, Provider, TestkitError, build_chaos_schedule,
-    sign_webhook,
+    CaptureStore, CapturedDelivery, ChaosMode, Provider, build_chaos_schedule, sign_webhook,
 };
 
 #[derive(Debug, Parser)]
@@ -978,7 +977,7 @@ async fn spawn_console_api(addr: SocketAddr, state: Arc<api::ApiState>) {
     });
 }
 
-fn seed_captures(store: &mut CaptureStore) -> Result<(), TestkitError> {
+fn seed_captures(store: &mut CaptureStore) -> Result<(), Box<dyn std::error::Error>> {
     let body =
         br#"{"id":"evt_01jdx","type":"customer.subscription.updated","data":{"plan":"pro"}}"#;
     let headers = sign_webhook(
@@ -999,7 +998,8 @@ fn seed_captures(store: &mut CaptureStore) -> Result<(), TestkitError> {
         target_duration_ms: Some(24),
         headers,
         raw_body: body.to_vec(),
-    })
+    })?;
+    Ok(())
 }
 
 fn unix_now_sec() -> i64 {

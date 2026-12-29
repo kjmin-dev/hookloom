@@ -49,6 +49,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: mise run check:rust
 
+  # A job of its own: a new advisory can fail it without any change here.
+  dependencies:
+    name: Dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust cargo-deny
+      - run: mise run check:deps
+
   tunnel-e2e:
     name: Tunnel end-to-end
     runs-on: ubuntu-latest

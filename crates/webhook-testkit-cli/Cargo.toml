@@ -17,7 +17,7 @@ workspace = true
 base64.workspace = true
 clap.workspace = true
 futures-util.workspace = true
-webhook-testkit-core.workspace = true
+webhook-testkit-core = { workspace = true, features = ["capture-store"] }
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

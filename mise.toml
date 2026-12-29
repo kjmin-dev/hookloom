@@ -5,6 +5,7 @@ node = "26.13.1"
 pnpm = "12.19.0"
 rust = { version = "1.100.0", components = "rustfmt,clippy" }
 actionlint = "1.7.12"
+cargo-deny = "0.22.3"
 shellcheck = "0.11.0"
 
 [tasks.install]
@@ -44,12 +45,19 @@ run = [
 ]
 
 [tasks."check:rust"]
-description = "Format-check, Clippy-check, and test all Rust crates"
+description = "Format-check, Clippy-check, and test all Rust crates, and the core library as others use it"
 run = [
   "cargo fmt --all -- --check",
   "cargo clippy --all-targets -- -D warnings",
   "cargo test --workspace",
+  # Alone, the library is built without `capture-store`, which the CLI turns on for the workspace.
+  "cargo clippy -p webhook-testkit-core --all-targets -- -D warnings",
+  "cargo test -p webhook-testkit-core",
 ]
+
+[tasks."check:deps"]
+description = "Check the Rust dependencies for known vulnerabilities, licenses and sources"
+run = "cargo deny --workspace check"
 
 [tasks."e2e:tunnel"]
 description = "Run relay Worker (wrangler dev) + webhook-testkit connect + HMAC-verifying target end to end"
@@ -58,4 +66,4 @@ run = "node scripts/e2e-tunnel.mjs"
 
 [tasks.check]
 description = "Run every check enforced in CI"
-depends = ["check:docs", "check:workflows", "check:js", "check:rust"]
+depends = ["check:docs", "check:workflows", "check:js", "check:rust", "check:deps"]

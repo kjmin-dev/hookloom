@@ -1,0 +1,16 @@
+# Checked by `mise run check:deps`: known vulnerabilities, licenses and sources of the Rust crates.
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+# All permissive. Add one only after reading what it asks of whoever ships the binary.
+allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Zlib"]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-git = "deny"
+unknown-registry = "deny"
