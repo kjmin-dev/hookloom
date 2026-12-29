@@ -137,7 +137,7 @@ The exact captured bytes are re-signed with `--secret` at the current timestamp 
 Add the gate to a GitHub Actions job, after your install and build steps:
 
 ```yaml
-- uses: kjmin-dev/webhook-testkit@v0.2.0
+- uses: kjmin-dev/webhook-testkit@v0.3.0
   with:
     command: npm start
     provider: stripe
