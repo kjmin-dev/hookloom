@@ -1,0 +1,48 @@
+name: Publish crates
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish to crates.io, e.g. v0.2.0.
+        required: true
+        type: string
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  MISE_AUTO_INSTALL: 'false'
+
+jobs:
+  crates-io:
+    name: crates.io
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust
+      - name: The tag matches the crate versions
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          versions=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[].version' | sort -u)
+          echo "tag $TAG, crates $versions"
+          test "$TAG" = "v$versions"
+      - name: Build the packages
+        run: cargo publish --workspace --locked --dry-run
+      # The step above built the packages, so no build script runs while the token is set.
+      - name: Upload the packages
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --workspace --locked --no-verify
