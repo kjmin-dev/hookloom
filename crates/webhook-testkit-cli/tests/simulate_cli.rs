@@ -435,6 +435,112 @@ async fn stripe_events_take_the_users_api_version_ids_and_fields() {
     assert!(paddle.stderr.contains("Stripe only"), "{}", paddle.stderr);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stripe_events_are_about_the_users_price() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = |name: &str, recurring: Value| {
+        let path = dir.path().join(name);
+        let price = serde_json::json!({
+            "id": "price_mine", "object": "price", "currency": "krw", "unit_amount": 9_900,
+            "metadata": { "plan": "pro" }, "recurring": recurring,
+            "product": { "id": "prod_mine", "object": "product", "name": "Pro" },
+        });
+        std::fs::write(&path, price.to_string()).expect("price");
+        path.display().to_string()
+    };
+    let monthly = file("monthly.json", serde_json::json!({ "interval": "month" }));
+    let once = file("once.json", Value::Null);
+    let with = |extra: &[&str]| {
+        let base = ["simulate", "stripe", "subscription-lifecycle", "--dry-run"];
+        run_cli(strings(
+            &[&base[..], &["--secret", DEV_SECRET], extra].concat(),
+        ))
+    };
+
+    let own = with(&["--price", &monthly]).await;
+    assert_eq!(own.code, 0, "{}", own.stderr);
+    let events = dry_run_bodies(&own);
+    let item = &events[6]["data"]["object"]["items"]["data"][0];
+    assert_eq!(item["price"]["id"], "price_mine");
+    assert_eq!(item["price"]["metadata"]["plan"], "pro");
+    assert_eq!(events[5]["data"]["object"]["total"], 9_900);
+    assert_eq!(events[5]["data"]["object"]["currency"], "krw");
+
+    let amount = with(&["--amount", "42000", "--currency", "KRW"]).await;
+    let paid = &dry_run_bodies(&amount)[5]["data"]["object"];
+    assert_eq!(
+        (&paid["total"], &paid["currency"]),
+        (&42_000.into(), &"krw".into())
+    );
+
+    // Nothing falls back to a made-up amount without saying so.
+    for (args, code, reason) in [
+        (&["--price", &once][..], 1, "none of the scenarios"),
+        (
+            &["--price", &monthly, "--price", &monthly],
+            1,
+            "one price of each type",
+        ),
+        (
+            &["--price", &monthly, "--id", "price=price_2"],
+            1,
+            "leave out their --id",
+        ),
+        (
+            &["--price", &monthly, "--amount", "1"],
+            2,
+            "cannot be used with",
+        ),
+        (&["--price", "missing.json"], 1, "missing.json"),
+        (&["--currency", "krw"], 2, "--amount"),
+        (&["--amount", "1", "--currency", "won!"], 2, "three letters"),
+    ] {
+        let refused = with(args).await;
+        assert_eq!(refused.code, code, "{args:?}: {}", refused.stderr);
+        assert!(
+            refused.stderr.contains(reason),
+            "{args:?}: {}",
+            refused.stderr
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_events_an_endpoint_is_registered_for_are_sent() {
+    let with = |events: &str| {
+        run_cli(strings(&[
+            "simulate",
+            "stripe",
+            "refund",
+            "--dry-run",
+            "--secret",
+            DEV_SECRET,
+            "--events",
+            events,
+        ]))
+    };
+    let some = with("checkout.session.completed,refund.*").await;
+    assert_eq!(some.code, 0, "{}", some.stderr);
+    let bodies = dry_run_bodies(&some);
+    let sent: Vec<&str> = bodies.iter().filter_map(|b| b["type"].as_str()).collect();
+    assert_eq!(
+        sent,
+        [
+            "checkout.session.completed",
+            "refund.created",
+            "refund.created",
+            "refund.updated"
+        ]
+    );
+    let typo = with("charge.refund").await;
+    assert_eq!(typo.code, 1);
+    assert!(
+        typo.stderr.contains("matches no event") && typo.stderr.contains("charge.refunded"),
+        "{}",
+        typo.stderr
+    );
+}
+
 /// Paddle's SDKs reject a signature that is more than 5 s old, and this chain spans 11 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn events_are_signed_when_they_are_sent() {
@@ -637,9 +743,9 @@ async fn a_handler_can_fetch_the_simulated_objects() {
         ]))
     };
     let api = format!("--stripe-api=127.0.0.1:{port}");
-    for scenario in ["subscription-lifecycle", "payment-failure"] {
-        let known = run("stripe", scenario, &api).await;
-        assert_eq!(known.code, 0, "{scenario}: {}", known.stderr);
+    for scenario in SCENARIOS.iter().filter(|s| s.provider == Provider::Stripe) {
+        let known = run("stripe", scenario.name, &api).await;
+        assert_eq!(known.code, 0, "{}: {}", scenario.name, known.stderr);
     }
     let closed = run("stripe", "payment-failure", "--json").await;
     assert_eq!(closed.code, 3, "the API is gone with the run");

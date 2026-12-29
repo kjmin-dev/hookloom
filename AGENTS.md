@@ -31,6 +31,7 @@
 | Run all CI checks locally    | `mise run check`           |
 | Run only Rust checks         | `mise run check:rust`      |
 | Run only TypeScript checks   | `mise run check:js`        |
+| Audit the Rust dependencies  | `mise run check:deps`      |
 | Verify Markdown links        | `mise run check:docs`      |
 | Validate GitHub workflows    | `mise run check:workflows` |
 | Tunnel end-to-end on workerd | `mise run e2e:tunnel`      |

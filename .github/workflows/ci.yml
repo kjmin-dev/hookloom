@@ -49,6 +49,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: mise run check:rust
 
+  # A job of its own: a new advisory can fail it without any change here.
+  dependencies:
+    name: Dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust cargo-deny
+      - run: mise run check:deps
+
   tunnel-e2e:
     name: Tunnel end-to-end
     runs-on: ubuntu-latest
@@ -78,11 +89,26 @@ jobs:
           command: node fixtures/ci-gate/handler.mjs
           provider: stripe
           api-version: 2025-02-24.acacia
+          amount: 42000
+          currency: krw
           ids: price=price_ci
           set: |
             checkout.session.completed:data.object.client_reference_id=user_1
             customer.subscription.*:data.object.metadata.userId=user_1
           stripe-api: true
+      - name: A handler with a fixed API address passes through the proxy
+        uses: ./
+        with:
+          command: FETCH=1 node fixtures/ci-gate/handler.mjs
+          provider: stripe
+          scenarios: |
+            one-time-payment
+            refund
+          events: |
+            checkout.session.completed
+            charge.refunded
+            refund.*
+          api-proxy: true
       - name: A handler that repeats side effects
         id: duplicates
         continue-on-error: true

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use http::Uri;
 use serde::Serialize;
-use webhook_testkit_core::simulate::{self, Fixture, SCENARIOS, SimulatedEvent};
+use webhook_testkit_core::simulate::{self, Fixture, SCENARIOS, SimulatedEvent, StripePrice};
 use webhook_testkit_core::{
     CaptureStore, CapturedDelivery, Provider, TestkitError, new_delivery_id,
 };
@@ -69,6 +69,13 @@ pub fn read_fixture(
     Ok(Fixture::parse(provider, &name, &json)?)
 }
 
+/// Reads a `--price` file.
+pub fn read_price(path: &Path) -> Result<StripePrice, Box<dyn std::error::Error>> {
+    let json = std::fs::read(path)
+        .map_err(|err| format!("cannot read price {}: {err}", path.display()))?;
+    Ok(StripePrice::parse(&path.display().to_string(), &json)?)
+}
+
 /// The captured events of one provider, for `webhook-testkit export`. `provider` is only needed
 /// when the captures do not tell: when there are several, or when a sender without headers of its
 /// own (PortOne, or Polar before it is recognized) was captured as `standard_webhooks`.
@@ -110,6 +117,38 @@ pub fn export_events(
         ));
     }
     Ok((provider, events))
+}
+
+/// Whether an endpoint that is registered for `patterns` gets the event. A trailing `*` matches a
+/// prefix, and no pattern at all means every event.
+pub fn is_registered(patterns: &[String], event_name: &str) -> bool {
+    patterns.is_empty()
+        || patterns.iter().any(|pattern| {
+            pattern
+                .strip_suffix('*')
+                .map_or(pattern == event_name, |prefix| {
+                    event_name.starts_with(prefix)
+                })
+        })
+}
+
+/// Refuses a pattern that matches none of the events, which is a typo.
+pub fn check_registered(patterns: &[String], event_names: &[&str]) -> Result<(), String> {
+    let unknown = patterns.iter().find(|pattern| {
+        !event_names
+            .iter()
+            .any(|name| is_registered(std::slice::from_ref(pattern), name))
+    });
+    let Some(unknown) = unknown else {
+        return Ok(());
+    };
+    let mut known = event_names.to_vec();
+    known.sort_unstable();
+    known.dedup();
+    Err(format!(
+        "--events {unknown} matches no event; this run has {}",
+        known.join(", ")
+    ))
 }
 
 /// Signs every event of the chain over its exact body.

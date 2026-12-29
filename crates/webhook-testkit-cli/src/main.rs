@@ -1,4 +1,5 @@
 mod api;
+mod api_proxy;
 mod chaos;
 mod ci_gate;
 mod outbound;
@@ -27,12 +28,12 @@ use hyper_util::rt::TokioIo;
 use serde_json::json;
 use tokio::net::TcpListener;
 use webhook_testkit_core::simulate::{
-    ApiVersion, OrderOptions, Override, PinnedId, ScenarioOptions, StripeOptions, api_objects,
-    build_scenario, check_overrides,
+    ApiVersion, Interval, ObjectKind, OrderOptions, Override, PinnedId, ScenarioOptions,
+    StripeOptions, StripePrice, api_objects, build_scenario, check_overrides, check_prices,
+    scenarios_for,
 };
 use webhook_testkit_core::{
-    CaptureStore, CapturedDelivery, ChaosMode, Provider, TestkitError, build_chaos_schedule,
-    sign_webhook,
+    CaptureStore, CapturedDelivery, ChaosMode, Provider, build_chaos_schedule, sign_webhook,
 };
 
 #[derive(Debug, Parser)]
@@ -170,6 +171,13 @@ enum Command {
         /// `<PROVIDER>_API_BASE`, e.g. `STRIPE_API_BASE`.
         #[arg(long, alias = "stripe-api-env", value_name = "NAME")]
         api_env: Option<String>,
+        /// Run that API also for a server whose code has the provider's address fixed. Your server
+        /// gets an HTTPS proxy and a certificate for this run in its environment (`HTTPS_PROXY`,
+        /// `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, …). The proxy leads the provider's API host to
+        /// the stand-in and passes everything else on. The report says so if your server's HTTP
+        /// client ignores the proxy or does not trust the certificate.
+        #[arg(long)]
+        api_proxy: bool,
         /// Shell command that creates what the events refer to, such as the orders being paid. It
         /// runs before every check and reads what is about to be sent from its standard input: a
         /// JSON array with `scenario`, `events` (`name` and `body`) and `objects` (what the API
@@ -193,6 +201,11 @@ enum Command {
         /// Check to leave out (repeatable).
         #[arg(long, value_enum, value_name = "CHECK")]
         skip: Vec<ci_gate::SkippableCheck>,
+        /// In `out-of-order`, send an event again that your handler rejected, after the others, as
+        /// the provider does. For a handler that answers with an error on purpose when what the
+        /// event is about has not arrived yet. Fails only if it keeps rejecting the event.
+        #[arg(long)]
+        redeliver: bool,
         /// Shell command that prints what your handler stored, one fact per line and in any order,
         /// e.g. `psql "$DATABASE_URL" -Atc 'select id, status from subscriptions'`. Every way of
         /// delivering the events must leave the same lines about them as delivering them once and
@@ -373,6 +386,12 @@ struct SimulatedDataArgs {
     /// 2026-12-16.endive.
     #[arg(long, value_name = "VERSION")]
     api_version: Option<ApiVersion>,
+    /// Use your own Stripe price, from a JSON file with a Price object as `stripe prices retrieve
+    /// price_…` prints it: its ID, amount, currency, billing period and metadata, in every event
+    /// and in what the API stand-in returns. Expand `product` to have the product's name and
+    /// metadata too. Repeatable: subscriptions use a recurring price, payments a one-time one.
+    #[arg(long = "price", value_name = "FILE", conflicts_with = "amount")]
+    prices: Vec<PathBuf>,
     /// Use your own ID for a Stripe object (repeatable), e.g. `price=price_1Abc`.
     #[arg(long = "id", value_name = "NAME=ID")]
     ids: Vec<PinnedId>,
@@ -381,33 +400,87 @@ struct SimulatedDataArgs {
     /// optional and may end in `*`; the value is JSON, or else text.
     #[arg(long = "set", value_name = "[EVENT:]PATH=VALUE")]
     overrides: Vec<Override>,
-    /// What the order of a tosspayments or portone payment costs, in won. Defaults to 15000.
-    #[arg(long, value_name = "WON", value_parser = clap::value_parser!(i64).range(100..))]
+    /// Send only these events of each chain, comma-separated or repeated, as an endpoint gets only
+    /// those it is registered for, e.g. `checkout.session.completed,charge.refunded`. A name may
+    /// end in `*`. The API stand-in knows about the others too.
+    #[arg(long, value_name = "NAMES", value_delimiter = ',')]
+    events: Vec<String>,
+    /// What is paid, in the smallest unit of the currency. For stripe it is the unit amount of the
+    /// price: 4900 is $49.00, or 4,900 won with `--currency krw`. For tosspayments and portone it
+    /// is the order's total in won, 15000 by default.
+    #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
     amount: Option<i64>,
+    /// Currency of `--amount` for stripe, as an ISO code. Defaults to usd.
+    #[arg(long, value_name = "CODE", requires = "amount", value_parser = parse_currency)]
+    currency: Option<String>,
+}
+
+fn parse_currency(raw: &str) -> Result<String, String> {
+    if raw.len() == 3 && raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        Ok(raw.to_ascii_lowercase())
+    } else {
+        Err("expected a code of three letters, such as usd or krw".to_owned())
+    }
 }
 
 impl SimulatedDataArgs {
-    fn stripe(&self) -> StripeOptions {
-        StripeOptions {
+    /// `scenarios` are the ones this run sends.
+    fn stripe(&self, scenarios: &[&str]) -> Result<StripeOptions, Box<dyn std::error::Error>> {
+        let prices = if let Some(amount) = self.amount {
+            let currency = self.currency.as_deref().unwrap_or("usd");
+            vec![
+                StripePrice::recurring(currency, amount, Interval::Month),
+                StripePrice::one_time(currency, amount),
+            ]
+        } else {
+            let prices = self
+                .prices
+                .iter()
+                .map(|path| simulate::read_price(path))
+                .collect::<Result<Vec<_>, _>>()?;
+            check_prices(&prices, scenarios)?;
+            prices
+        };
+        Ok(StripeOptions {
             api_version: self.api_version.clone().unwrap_or_default(),
             pinned_ids: self.ids.clone(),
-        }
+            prices,
+        })
     }
 
     /// Refuses options that would silently do nothing.
     fn check(&self, provider: Provider, uses_scenarios: bool) -> Result<(), &'static str> {
-        if self.amount.is_some() {
-            check_order(provider)?;
+        if let Some(amount) = self.amount {
+            if has_orders(provider) {
+                if amount < 100 {
+                    return Err("--amount is in won here, and must be at least 100");
+                }
+            } else if provider != Provider::Stripe {
+                return Err("--amount applies to stripe, tosspayments and portone only");
+            }
             if !uses_scenarios {
                 return Err("--amount shapes scenarios, but only a --fixture is sent; use --set");
             }
         }
-        if self.api_version.is_none() && self.ids.is_empty() {
+        let about_price =
+            |pinned: &PinnedId| matches!(pinned.kind, ObjectKind::Price | ObjectKind::Product);
+        if !self.prices.is_empty() && self.ids.iter().any(about_price) {
+            return Err("--price already names the price and its product; leave out their --id");
+        }
+        let shapes_stripe = self.api_version.is_some()
+            || !self.ids.is_empty()
+            || !self.prices.is_empty()
+            || self.currency.is_some();
+        if !shapes_stripe {
             Ok(())
         } else if provider != Provider::Stripe {
-            Err("--api-version and --id apply to Stripe only; use --set for other providers")
+            Err(
+                "--api-version, --id, --price and --currency apply to Stripe only; use --set for other providers",
+            )
         } else if !uses_scenarios {
-            Err("--api-version and --id shape scenarios, but only a --fixture is sent; use --set")
+            Err(
+                "--api-version, --id and --price shape scenarios, but only a --fixture is sent; use --set",
+            )
         } else {
             Ok(())
         }
@@ -584,8 +657,8 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             let provider = parse_provider(&provider.unwrap_or_default())?;
             data.check(provider, fixture.is_none())?;
-            if order_id.is_some() {
-                check_order(provider)?;
+            if order_id.is_some() && !has_orders(provider) {
+                return Err("--order-id applies to tosspayments and portone only".into());
             }
             provider_api::check(api, provider)?;
             let secret = secret.filter(|s| !s.is_empty()).ok_or(
@@ -602,7 +675,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let options = ScenarioOptions {
                     seed,
                     end_sec,
-                    stripe: data.stripe(),
+                    stripe: data.stripe(&[scenario.as_str()])?,
                     order: OrderOptions {
                         id: order_id,
                         amount: data.amount,
@@ -615,6 +688,11 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
                 (scenario, events)
             };
+            let names: Vec<&str> = events.iter().map(|event| event.name.as_str()).collect();
+            simulate::check_registered(&data.events, &names)?;
+            let history: Vec<Vec<u8>> = events.iter().map(|event| event.body.clone()).collect();
+            let mut events = events;
+            events.retain(|event| simulate::is_registered(&data.events, &event.name));
             check_overrides(&data.overrides, events.iter().map(|e| e.name.as_str()))?;
             if dry_run {
                 let chain = simulate::sign_chain(provider, &secret, &events)?;
@@ -634,7 +712,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         .map_err(|err| {
                             format!("cannot run the {api_name} API stand-in at {listen}: {err}")
                         })?;
-                    api.add_chain(objects, events.iter().map(|event| event.body.as_slice()));
+                    api.add_chain(objects, history.iter().map(Vec::as_slice));
                     eprintln!(
                         "webhook-testkit: {api_name} API stand-in at {}",
                         api.base_url()
@@ -683,17 +761,19 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             target,
             provider,
             url,
-            scenarios,
+            mut scenarios,
             fixtures,
             data,
             api,
             api_env,
+            api_proxy,
             prepare,
             secret,
             mut secret_env,
             copies,
             seed,
             skip,
+            redeliver,
             state,
             crash_points,
             assert,
@@ -717,7 +797,16 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             if secret_env.is_empty() {
                 secret_env.push(ci_gate::default_secret_env(provider));
             }
-            data.check(provider, !scenarios.is_empty() || fixtures.is_empty())?;
+            if scenarios.is_empty() && fixtures.is_empty() {
+                scenarios.extend(scenarios_for(provider).map(|info| info.name.to_owned()));
+            }
+            data.check(provider, !scenarios.is_empty())?;
+            let sent: Vec<&str> = scenarios.iter().map(String::as_str).collect();
+            let stripe = data.stripe(&sent)?;
+            let api = api.or_else(|| {
+                let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+                api_proxy.then_some(any_port)
+            });
             provider_api::check(api, provider)?;
             if settle.is_some() && state.is_none() && assert.is_none() {
                 return Err("--settle is for --state and --assert; pass one of them".into());
@@ -731,12 +820,15 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     .iter()
                     .map(|path| simulate::read_fixture(path, provider))
                     .collect::<Result<_, _>>()?,
-                stripe: data.stripe(),
+                stripe,
                 amount: data.amount,
                 overrides: data.overrides,
+                events: data.events,
+                redeliver,
                 api: api.map(|listen| ci_gate::ApiConfig {
                     listen,
                     env: api_env.unwrap_or_else(|| provider_api::default_env(provider)),
+                    proxy: api_proxy,
                 }),
                 prepare,
                 secret: ci_gate::SecretSource::resolve(secret, &secret_env, |name| {
@@ -902,12 +994,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn check_order(provider: Provider) -> Result<(), &'static str> {
-    if matches!(provider, Provider::TossPayments | Provider::PortOne) {
-        Ok(())
-    } else {
-        Err("--order-id and --amount apply to tosspayments and portone only")
-    }
+/// The gateways whose payments are for an order of the merchant.
+const fn has_orders(provider: Provider) -> bool {
+    matches!(provider, Provider::TossPayments | Provider::PortOne)
 }
 
 /// The captures named by `deliveries`, or else the `count` most recent ones, oldest first.
@@ -978,7 +1067,7 @@ async fn spawn_console_api(addr: SocketAddr, state: Arc<api::ApiState>) {
     });
 }
 
-fn seed_captures(store: &mut CaptureStore) -> Result<(), TestkitError> {
+fn seed_captures(store: &mut CaptureStore) -> Result<(), Box<dyn std::error::Error>> {
     let body =
         br#"{"id":"evt_01jdx","type":"customer.subscription.updated","data":{"plan":"pro"}}"#;
     let headers = sign_webhook(
@@ -999,7 +1088,8 @@ fn seed_captures(store: &mut CaptureStore) -> Result<(), TestkitError> {
         target_duration_ms: Some(24),
         headers,
         raw_body: body.to_vec(),
-    })
+    })?;
+    Ok(())
 }
 
 fn unix_now_sec() -> i64 {

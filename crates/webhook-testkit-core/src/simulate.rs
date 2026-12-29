@@ -20,7 +20,10 @@ use serde_json::{Map, Value, json};
 
 pub use fixture::{Fixture, event_name, export};
 pub use overrides::{Override, check_overrides};
-pub use stripe::{ApiVersion, ObjectKind, PinnedId, StripeOptions};
+pub use stripe::{
+    ApiVersion, Billing, Interval, ObjectKind, PinnedId, PriceType, StripeOptions, StripePrice,
+    StripeProduct, check_prices,
+};
 
 use crate::time::{iso8601, iso8601_ms};
 use crate::{Provider, TestkitError, prepare_replay, sign_webhook};
@@ -43,6 +46,36 @@ pub const SCENARIOS: &[ScenarioInfo] = &[
         provider: Provider::Stripe,
         name: "payment-failure",
         description: "renewal invoice fails twice, subscription goes past_due, then is canceled",
+    },
+    ScenarioInfo {
+        provider: Provider::Stripe,
+        name: "one-time-payment",
+        description: "payment in Checkout: payment intent created -> charge succeeded -> checkout completed -> charge settled",
+    },
+    ScenarioInfo {
+        provider: Provider::Stripe,
+        name: "payment-retry",
+        description: "payment with a saved card, such as an automatic top-up: declined, then succeeds with a second charge",
+    },
+    ScenarioInfo {
+        provider: Provider::Stripe,
+        name: "card-setup",
+        description: "card saved in Checkout without a payment: setup intent -> payment method attached -> checkout completed",
+    },
+    ScenarioInfo {
+        provider: Provider::Stripe,
+        name: "refund",
+        description: "payment -> a third refunded -> the rest refunded -> bank reference",
+    },
+    ScenarioInfo {
+        provider: Provider::Stripe,
+        name: "dispute-lost",
+        description: "payment -> dispute created -> funds withdrawn -> evidence submitted -> lost",
+    },
+    ScenarioInfo {
+        provider: Provider::Stripe,
+        name: "dispute-won",
+        description: "payment -> dispute created -> funds withdrawn -> evidence submitted -> won -> funds reinstated",
     },
     ScenarioInfo {
         provider: Provider::Paddle,
@@ -250,6 +283,21 @@ pub enum SimulateError {
     InvalidApiVersion(String),
     #[error("invalid ID `{raw}`; expected NAME=ID, where NAME is one of {known}")]
     InvalidPinnedId { raw: String, known: String },
+    #[error("invalid price {name}: {reason}")]
+    InvalidPrice { name: String, reason: String },
+    #[error(
+        "scenario `{scenario}` needs a {kind} price, and none of the given ones is; add one, or leave the scenario out"
+    )]
+    MissingPrice {
+        scenario: String,
+        kind: &'static str,
+    },
+    #[error("the {kind} price {price} would not be used: {reason}")]
+    UnusedPrice {
+        price: String,
+        kind: &'static str,
+        reason: &'static str,
+    },
     #[error("invalid override `{raw}`: {reason}")]
     InvalidOverride { raw: String, reason: String },
     #[error("override `{raw}` matches no event; this run sends {sent}")]
@@ -288,6 +336,9 @@ pub struct OrderOptions {
 pub struct ApiObject {
     pub value: Value,
     pub expandable: Map<String, Value>,
+    /// Fields that changed after the last event about the object, as a charge is `disputed` after
+    /// its bank opened a dispute. An API shows them, whatever the events said.
+    pub changed_later: Map<String, Value>,
 }
 
 impl ApiObject {
@@ -298,6 +349,7 @@ impl ApiObject {
                 Value::Object(map) => map,
                 _ => Map::new(),
             },
+            changed_later: Map::new(),
         }
     }
 
@@ -322,11 +374,10 @@ pub fn build_scenario(
     } = options;
     let mut ids = Ids::for_scenario(provider, scenario, *seed);
     let specs = match (provider, scenario) {
-        (Provider::Stripe, "subscription-lifecycle") => {
-            stripe::subscription_lifecycle(&mut ids, stripe_options, *end_sec)
-        }
-        (Provider::Stripe, "payment-failure") => {
-            stripe::payment_failure(&mut ids, stripe_options, *end_sec)
+        (Provider::Stripe, _) => {
+            stripe::chain(&mut ids, scenario, stripe_options, *end_sec)?
+                .ok_or_else(|| unknown_scenario(provider, scenario))?
+                .0
         }
         (Provider::Paddle, "subscription-lifecycle") => {
             paddle::subscription_lifecycle(&mut ids, *end_sec)
@@ -414,7 +465,9 @@ pub fn api_objects(
     let mut ids = Ids::for_scenario(provider, scenario, options.seed);
     let end_sec = options.end_sec;
     match provider {
-        Provider::Stripe => stripe::api_objects(&mut ids, scenario, &options.stripe, end_sec),
+        Provider::Stripe => {
+            stripe::chain(&mut ids, scenario, &options.stripe, end_sec)?.map(|(_, objects)| objects)
+        }
         Provider::TossPayments => {
             toss::chain(&mut ids, scenario, &options.order, end_sec).map(|(_, objects)| objects)
         }
@@ -1007,7 +1060,7 @@ mod tests {
         let err = build_scenario(Provider::Stripe, "nope", &options(1)).expect_err("unknown");
         assert_eq!(
             err.to_string(),
-            "unknown scenario `nope` for stripe; available: subscription-lifecycle, payment-failure"
+            "unknown scenario `nope` for stripe; available: subscription-lifecycle, payment-failure, one-time-payment, payment-retry, card-setup, refund, dispute-lost, dispute-won"
         );
         for provider in Provider::ALL {
             assert!(

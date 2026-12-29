@@ -86,7 +86,7 @@ webhook-testkit simulate stripe subscription-lifecycle \
 webhook-testkit simulate --list
 ```
 
-한 체인의 이벤트들은 같은 고객·구독·주문·이슈 ID를 공유하고, 프로바이더 고유 메타데이터 헤더를 달며, 보내는 순간에 원본 바이트로 서명됩니다. 시나리오는 구독의 갱신·결제 실패·해지(Stripe, Paddle, Polar), 카드 결제·가상계좌·취소(토스페이먼츠, 포트원), 주문과 상품 변경(Shopify), 풀 리퀘스트(GitHub)를 다루고, Standard Webhooks, Clerk, Linear, ElevenLabs도 지원합니다. 2xx가 아닌 응답이 하나라도 있으면 종료 코드 `3`으로 끝납니다. `--dry-run`은 서명된 요청을 출력만 하고, `--seed`와 `--at`으로 바이트를 재현할 수 있으며, `--db webhook-testkit.db`로 기록하면 `chaos run`으로 다시 재전송할 수 있습니다. 자세한 내용은 [설계 문서](docs/design.md#7-offline-provider-simulation)에 있습니다.
+한 체인의 이벤트들은 같은 고객·구독·주문·이슈 ID를 공유하고, 프로바이더 고유 메타데이터 헤더를 달며, 보내는 순간에 원본 바이트로 서명됩니다. 시나리오는 구독의 갱신·결제 실패·해지(Stripe, Paddle, Polar), 일회성 결제·카드 등록·환불·분쟁(Stripe), 카드 결제·가상계좌·취소(토스페이먼츠, 포트원), 주문과 상품 변경(Shopify), 풀 리퀘스트(GitHub)를 다루고, Standard Webhooks, Clerk, Linear, ElevenLabs도 지원합니다. 2xx가 아닌 응답이 하나라도 있으면 종료 코드 `3`으로 끝납니다. `--dry-run`은 서명된 요청을 출력만 하고, `--seed`와 `--at`으로 바이트를 재현할 수 있으며, `--db webhook-testkit.db`로 기록하면 `chaos run`으로 다시 재전송할 수 있습니다. 자세한 내용은 [설계 문서](docs/design.md#7-offline-provider-simulation)에 있습니다.
 
 핸들러가 조회하는 사용자와 가격을 찾을 수 있도록 Stripe 이벤트를 내 백엔드에 맞춥니다.
 
@@ -94,11 +94,11 @@ webhook-testkit simulate --list
 webhook-testkit simulate stripe subscription-lifecycle \
   --target http://localhost:3000/webhooks/stripe --secret whsec_dev \
   --api-version 2025-02-24.acacia \
-  --id price=price_1Abc \
+  --price price.json \
   --set checkout.session.completed:data.object.client_reference_id=user_1
 ```
 
-`--api-version`의 기본값은 `2026-12-16.endive`이며, SDK가 고정한 버전을 지정합니다. Go와 .NET SDK는 릴리스 계열이 다른 이벤트를 거부합니다. 핸들러가 Stripe에서 객체를 조회한다면 `--api`를 추가하고 SDK가 `http://127.0.0.1:12111`을 쓰게 합니다.
+`--api-version`의 기본값은 `2026-12-16.endive`이며, SDK가 고정한 버전을 지정합니다. Go와 .NET SDK는 릴리스 계열이 다른 이벤트를 거부합니다. `--price`에는 `stripe prices retrieve price_1Abc`가 출력하는 Price 객체를 파일로 지정합니다. 모든 이벤트와 API 대역이 그 가격의 ID, 금액, 통화, 청구 주기, 메타데이터를 씁니다. 금액만 바꾸려면 `--amount 9900 --currency krw`, ID만 바꾸려면 `--id price=price_1Abc`를 씁니다. 핸들러가 Stripe에서 객체를 조회한다면 `--api`를 추가하고 SDK가 `http://127.0.0.1:12111`을 쓰게 합니다.
 
 토스페이먼츠와 포트원은 금액을 믿기 전에 결제를 조회하라고 안내합니다. `--api`는 이 조회 요청에도 답하며, 내 데이터베이스에 있는 주문의 결제로 만들 수 있습니다.
 
@@ -139,12 +139,20 @@ GitHub Actions 작업에서 설치와 빌드 단계 뒤에 추가합니다.
 
 ```yaml
 api-version: 2025-02-24.acacia
-ids: price=price_1Abc
+prices: test/fixtures/price.json
 set: |
   checkout.session.completed:data.object.client_reference_id=user_1
   customer.subscription.*:data.object.metadata.userId=user_1
-fixtures: test/fixtures/refund.json
+fixtures: test/fixtures/recorded.json
+# 엔드포인트가 구독한 이벤트만 보냅니다.
+events: |
+  checkout.session.completed
+  customer.subscription.*
+  invoice.paid
+  charge.refunded
 ```
+
+보낼 체인은 `scenarios`로 고르고, 지정하지 않으면 그 프로바이더의 시나리오를 모두 보냅니다. 대상이 아직 도착하지 않은 이벤트를 핸들러가 일부러 거절한다면 `redeliver: true`를 지정합니다.
 
 대부분의 핸들러는 무슨 일이 있어도 `{"received":true}`로 답합니다. 핸들러가 저장한 내용을 출력하는 명령을 지정하면 응답 대신 그 내용을 비교합니다. 중복, 순서 변경, 한 변경에 대한 이벤트 두 개, 크래시 모두 순서대로 한 번 전달했을 때와 같은 데이터를 남겨야 합니다.
 
@@ -166,6 +174,8 @@ api: true
 const api = process.env.STRIPE_API_BASE && new URL(process.env.STRIPE_API_BASE);
 const stripe = new Stripe(key, api ? { host: api.hostname, port: api.port, protocol: 'http' } : {});
 ```
+
+API 주소가 코드에 고정돼 있다면 대신 `api-proxy: true`를 씁니다. 게이트가 이번 실행에만 쓰는 HTTPS 프록시와 인증서를 서버에 넘겨, `api.stripe.com`으로 가는 요청을 시뮬레이션한 API로 보냅니다. Linux에서는 대부분의 HTTP 클라이언트가 되지만, 루트 인증서를 내장한 클라이언트(reqwest의 `rustls-tls-webpki-roots` 등)는 안 되며 그 경우 보고서가 이유를 알려 줍니다. [되는 클라이언트 목록](docs/design.md#9-ci-gate)을 참고하세요.
 
 이벤트마다 이 API를 실패시켜, 재시도했을 때 작업이 마무리되는지도 확인합니다.
 

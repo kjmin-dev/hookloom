@@ -23,6 +23,7 @@ use hyper::service::service_fn;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::Value;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use webhook_testkit_core::{Provider, verify_webhook};
 
@@ -145,6 +146,19 @@ async fn handle(fixture: &str, state: &State, req: Request<Incoming>) -> Respons
             );
         }
     }
+    // Never recovers from an invoice that came before its customer.
+    if fixture == "rejects-second-order" {
+        let customer = object["customer"].as_str().or(object["id"].as_str());
+        let customer = customer.unwrap_or_default().to_owned();
+        let mut customers = state.customers.lock().expect("customers");
+        let poisoned = format!("poisoned {customer}");
+        if event["type"] == "customer.created" && !customers.contains(&poisoned) {
+            customers.insert(customer);
+        } else if !customers.contains(&customer) {
+            customers.insert(poisoned);
+            return reply(StatusCode::INTERNAL_SERVER_ERROR, "poisoned".to_owned());
+        }
+    }
     if fixture == "needs-user"
         && event["type"] == "checkout.session.completed"
         && object["client_reference_id"] != "user_1"
@@ -156,6 +170,11 @@ async fn handle(fixture: &str, state: &State, req: Request<Incoming>) -> Respons
             Ok(()) => reply(StatusCode::OK, "{\"ok\":true}".to_owned()),
             Err(reason) => reply(StatusCode::INTERNAL_SERVER_ERROR, reason),
         };
+    }
+    if fixture.starts_with("ledger") {
+        // Long enough to crash in between.
+        tokio::time::sleep(SIDE_EFFECT).await;
+        return handle_ledger(fixture, state, &event);
     }
     if fixture.starts_with("store") {
         return handle_stored(fixture, state, &event).await;
@@ -261,6 +280,64 @@ async fn fetch(env: &str, authorization: &str, path: &str) -> Result<Value, Stri
     serde_json::from_slice(&body.to_bytes()).map_err(|err| err.to_string())
 }
 
+/// `GET` from `https://api.stripe.com`, which is all this client knows. Like most, it follows
+/// `HTTPS_PROXY`, and trusts what `SSL_CERT_FILE` names unless it has roots of its own.
+async fn fetch_fixed(path: &str, system_roots: bool) -> Result<Value, String> {
+    const HOST: &str = "api.stripe.com";
+    let text = |err: &dyn std::fmt::Display| err.to_string();
+    let proxy = std::env::var("HTTPS_PROXY").map_err(|_| "no proxy, and no network here")?;
+    let mut stream = tokio::net::TcpStream::connect(proxy.trim_start_matches("http://"))
+        .await
+        .map_err(|err| text(&err))?;
+    let hello = format!("CONNECT {HOST}:443 HTTP/1.1\r\nhost: {HOST}:443\r\n\r\n");
+    stream
+        .write_all(hello.as_bytes())
+        .await
+        .map_err(|err| text(&err))?;
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.map_err(|err| text(&err))?);
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    if system_roots {
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|err| text(&err))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(HOST.try_into().expect("host name"), stream)
+        .await
+        .map_err(|err| text(&err))?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .map_err(|err| text(&err))?;
+    tokio::spawn(connection);
+    let request = Request::get(path)
+        .header("host", HOST)
+        .header("authorization", "Bearer sk_test_x")
+        .body(Full::<Bytes>::default())
+        .expect("request");
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|err| text(&err))?;
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|err| text(&err))?;
+    if status != StatusCode::OK {
+        return Err(format!("{HOST}: {status}"));
+    }
+    serde_json::from_slice(&body.to_bytes()).map_err(|err| text(&err))
+}
+
 /// The handler the documentation of Toss Payments and PortOne describes: finds its own order, looks
 /// the payment up, compares the amounts, and keeps what the payment is now.
 async fn handle_payment(provider: Provider, event: &Value) -> Result<(), String> {
@@ -296,6 +373,52 @@ async fn handle_payment(provider: Provider, event: &Value) -> Result<(), String>
     std::fs::write(store.join(format!("paid-{id}")), line).map_err(|err| err.to_string())
 }
 
+/// Handlers that keep what customers paid, got back and disputed, one file per payment or refund.
+fn handle_ledger(fixture: &str, state: &State, event: &Value) -> Response<Full<Bytes>> {
+    const DISPUTE: [&str; 4] = ["needs_response", "under_review", "lost", "won"];
+    let store = std::path::PathBuf::from(std::env::var("FIXTURE_STORE").expect("store"));
+    let object = &event["data"]["object"];
+    let text = |field: &str| object[field].as_str().unwrap_or_default().to_owned();
+    let _writing = state.orders.lock().expect("one writer");
+    let write = |name: String, line: String| std::fs::write(store.join(name), line).expect("line");
+    let payment = text("payment_intent");
+    let known = store.join(format!("paid-{payment}")).exists();
+    match event["type"].as_str().unwrap_or_default() {
+        "checkout.session.completed" => {
+            let line = format!("paid {payment} {}\n", object["amount_total"]);
+            write(format!("paid-{payment}"), line);
+        }
+        // Rejects what it is not registered for, as a strict router does.
+        kind if fixture == "ledger-strict" && kind != "refund.created" => {
+            return reply(StatusCode::BAD_REQUEST, format!("unexpected {kind}"));
+        }
+        // On purpose: Stripe sends it again, and by then the payment is there.
+        "refund.created" | "charge.dispute.closed"
+            if fixture == "ledger-waits-for-payment" && !known =>
+        {
+            return reply(StatusCode::CONFLICT, format!("no payment {payment} yet"));
+        }
+        "refund.created" => {
+            let id = text("id");
+            write(
+                format!("refund-{id}"),
+                format!("refund {id} of {payment} {}\n", object["amount"]),
+            );
+        }
+        kind if kind.starts_with("charge.dispute.") => {
+            let path = store.join(format!("dispute-{}", text("id")));
+            let rank = |line: &str| DISPUTE.iter().position(|s| line.trim_end().ends_with(s));
+            let line = format!("dispute {} {}\n", text("id"), text("status"));
+            let before = std::fs::read_to_string(&path).unwrap_or_default();
+            if fixture == "ledger-overwrites" || rank(&line) > rank(&before) {
+                std::fs::write(path, line).expect("dispute");
+            }
+        }
+        _ => {}
+    }
+    reply(StatusCode::OK, "{\"received\":true}".to_owned())
+}
+
 /// Handlers that keep subscriptions and credits on disk, one file per fact, as a database would.
 async fn handle_stored(fixture: &str, state: &State, event: &Value) -> Response<Full<Bytes>> {
     const ORDER: [&str; 4] = ["incomplete", "active", "past_due", "canceled"];
@@ -321,7 +444,12 @@ async fn handle_stored(fixture: &str, state: &State, event: &Value) -> Response<
             }
         }
         let path = format!("/v1/subscriptions/{id}");
-        object = match fetch("STRIPE_API_BASE", "Bearer sk_test_x", &path).await {
+        let fetched = match fixture {
+            "store-fetches-fixed" => fetch_fixed(&path, true).await,
+            "store-fetches-own-roots" => fetch_fixed(&path, false).await,
+            _ => fetch("STRIPE_API_BASE", "Bearer sk_test_x", &path).await,
+        };
+        object = match fetched {
             Ok(object) => object,
             Err(reason) => return reply(StatusCode::INTERNAL_SERVER_ERROR, reason),
         };
@@ -476,7 +604,9 @@ fn gate_command(command: &str, provider: Provider, port: u16) -> Command {
         ))
         .args(["--target", command])
         .env_remove("WEBHOOK_TESTKIT_SECRET")
-        .env_remove("STRIPE_WEBHOOK_SECRET");
+        .env_remove("STRIPE_WEBHOOK_SECRET")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy");
     gate
 }
 
@@ -770,6 +900,125 @@ fn a_handler_that_fetches_from_stripe_is_tested_against_a_stand_in() {
         unused.stderr.contains("never called it"),
         "{}",
         unused.stderr
+    );
+}
+
+/// The same handler, but the address of the API is fixed in its code.
+#[test]
+fn a_fixed_api_address_leads_to_the_stand_in_through_the_proxy() {
+    let one = ["--scenario", "subscription-lifecycle", "--api-proxy"];
+    let run = |fixture: &'static str, extra: &'static [&'static str]| {
+        std::thread::spawn(move || run_stored(fixture, &[&one[..], extra].concat()))
+    };
+    let fixed = run("store-fetches-fixed", &["--crash-points", "1"]);
+    let own_roots = run("store-fetches-own-roots", &[]);
+    let unused = run("store", &[]);
+
+    let fixed = fixed.join().expect("gate thread");
+    assert_eq!(fixed.code, Some(0), "{}", fixed.stderr);
+    for check in ["out-of-order", "api-outage", "crash-retry", "stripe-api"] {
+        assert_eq!(fixed.check(check)["status"], "passed", "{check}");
+    }
+    assert_eq!(fixed.check("stripe-api")["warnings"], serde_json::json!([]));
+
+    // The report tells the two reasons apart why nothing reached the stand-in.
+    let own_roots = own_roots.join().expect("gate thread");
+    assert_eq!(own_roots.failed(), ["baseline"], "{}", own_roots.stderr);
+    assert!(
+        own_roots.stderr.contains("refused the certificate"),
+        "{}",
+        own_roots.stderr
+    );
+    let unused = unused.join().expect("gate thread");
+    assert_eq!(unused.code, Some(0), "{}", unused.stderr);
+    assert!(
+        unused.stderr.contains("never connected to api.stripe.com"),
+        "{}",
+        unused.stderr
+    );
+
+    let mut live = gate_command("true", Provider::Stripe, free_port());
+    live.arg("--api-proxy")
+        .env("STRIPE_SECRET_KEY", "rk_live_x");
+    let live = finish(live);
+    assert_eq!(live.code, Some(1), "{}", live.stderr);
+    assert!(live.stderr.contains("STRIPE_SECRET_KEY"), "{}", live.stderr);
+}
+
+/// Refunds and disputes are about a payment that a reordered delivery brings later.
+#[test]
+fn a_ledger_of_payments_refunds_and_disputes_is_compared() {
+    let run = |fixture: &'static str, extra: &'static [&'static str]| {
+        std::thread::spawn(move || {
+            let store = tempfile::tempdir().expect("tempdir");
+            let port = free_port();
+            let mut gate = gate_command(&server_command(fixture, port), Provider::Stripe, port);
+            gate.env("FIXTURE_STORE", store.path())
+                .args(["--state", r#"cat "$FIXTURE_STORE"/* 2>/dev/null; true"#])
+                .args(["--scenario", "refund", "--scenario", "dispute-won"])
+                .args(["--amount", "42000", "--currency", "krw"])
+                .args(extra);
+            finish(gate)
+        })
+    };
+    let correct = run("ledger", &["--crash-points", "1"]);
+    let overwrites = run("ledger-overwrites", &[]);
+    let waits = run("ledger-waits-for-payment", &[]);
+    let redelivered = run("ledger-waits-for-payment", &["--redeliver"]);
+    let strict = run("ledger-strict", &[]);
+    let registered = run(
+        "ledger-strict",
+        &["--events", "checkout.session.completed,refund.created"],
+    );
+    let typo = run("ledger", &["--events", "charge.refund"]);
+
+    let correct = correct.join().expect("gate thread");
+    assert_eq!(correct.code, Some(0), "{}", correct.stderr);
+    assert_eq!(correct.check("crash-retry")["status"], "passed");
+
+    let overwrites = overwrites.join().expect("gate thread");
+    assert_eq!(
+        overwrites.failed(),
+        ["out-of-order"],
+        "{}",
+        overwrites.stderr
+    );
+    assert!(
+        overwrites
+            .stderr
+            .contains("+ dispute <du_1> needs_response"),
+        "{}",
+        overwrites.stderr
+    );
+
+    // Asking for the event again is a finding unless the user says that it is on purpose.
+    let waits = waits.join().expect("gate thread");
+    assert_eq!(waits.failed(), ["out-of-order"], "{}", waits.stderr);
+    assert!(waits.stderr.contains("--redeliver"), "{}", waits.stderr);
+    let redelivered = redelivered.join().expect("gate thread");
+    assert_eq!(redelivered.code, Some(0), "{}", redelivered.stderr);
+    let summary = redelivered.check("out-of-order")["summary"].to_string();
+    assert!(summary.contains("accepted when sent again"), "{summary}");
+
+    let strict = strict.join().expect("gate thread");
+    assert_eq!(strict.failed(), ["baseline"], "{}", strict.stderr);
+    let registered = registered.join().expect("gate thread");
+    assert_eq!(registered.code, Some(0), "{}", registered.stderr);
+    let typo = typo.join().expect("gate thread");
+    assert_eq!(typo.code, Some(1), "{}", typo.stderr);
+    assert!(typo.stderr.contains("matches no event"), "{}", typo.stderr);
+}
+
+/// `--redeliver` forgives an event that was rejected once, not one that is never accepted.
+#[test]
+fn a_handler_that_keeps_rejecting_an_event_fails_even_with_redelivery() {
+    let run = run_fixture("needs-customer-first", &["--redeliver"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let run = run_fixture("rejects-second-order", &["--redeliver"]);
+    assert_eq!(run.failed(), ["out-of-order"], "{}", run.stderr);
+    assert_eq!(
+        run.kinds("out-of-order"),
+        BTreeSet::from(["retry_rejected"])
     );
 }
 

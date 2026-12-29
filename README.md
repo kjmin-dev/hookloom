@@ -96,7 +96,7 @@ webhook-testkit simulate stripe subscription-lifecycle \
 webhook-testkit simulate --list
 ```
 
-Each chain shares its customer, subscription, order or issue IDs across events, carries the provider's own metadata headers, and is signed over the exact bytes when it is sent. Scenarios cover subscriptions with renewals, failed payments and cancellations (Stripe, Paddle, Polar), card payments, virtual accounts and refunds (Toss Payments, PortOne), orders and product changes (Shopify), pull requests (GitHub), and more for Standard Webhooks, Clerk, Linear and ElevenLabs. The command exits `3` if any delivery is not answered with a 2xx. `--dry-run` prints the signed requests, `--seed` and `--at` make the bytes reproducible, and `--db webhook-testkit.db` records the chain so `chaos run` can replay it. Details are in [docs/design.md](docs/design.md#7-offline-provider-simulation).
+Each chain shares its customer, subscription, order or issue IDs across events, carries the provider's own metadata headers, and is signed over the exact bytes when it is sent. Scenarios cover subscriptions with renewals, failed payments and cancellations (Stripe, Paddle, Polar), one-time payments, saved cards, refunds and disputes (Stripe), card payments, virtual accounts and refunds (Toss Payments, PortOne), orders and product changes (Shopify), pull requests (GitHub), and more for Standard Webhooks, Clerk, Linear and ElevenLabs. The command exits `3` if any delivery is not answered with a 2xx. `--dry-run` prints the signed requests, `--seed` and `--at` make the bytes reproducible, and `--db webhook-testkit.db` records the chain so `chaos run` can replay it. Details are in [docs/design.md](docs/design.md#7-offline-provider-simulation).
 
 Make Stripe events match your backend, so that it finds the user and the price it looks up:
 
@@ -104,11 +104,11 @@ Make Stripe events match your backend, so that it finds the user and the price i
 webhook-testkit simulate stripe subscription-lifecycle \
   --target http://localhost:3000/webhooks/stripe --secret whsec_dev \
   --api-version 2025-02-24.acacia \
-  --id price=price_1Abc \
+  --price price.json \
   --set checkout.session.completed:data.object.client_reference_id=user_1
 ```
 
-`--api-version` defaults to `2026-12-16.endive`. Use the version your SDK is pinned to: the Go and .NET SDKs reject events from another release train. If your handler fetches objects from Stripe, add `--api` and point your SDK at `http://127.0.0.1:12111`.
+`--api-version` defaults to `2026-12-16.endive`. Use the version your SDK is pinned to: the Go and .NET SDKs reject events from another release train. `--price` is a Price object as `stripe prices retrieve price_1Abc` prints it: every event and the stand-in for the API then have its ID, amount, currency, billing period and metadata. To change only the amount, use `--amount 9900 --currency krw`; to change only the ID, `--id price=price_1Abc`. If your handler fetches objects from Stripe, add `--api` and point your SDK at `http://127.0.0.1:12111`.
 
 Toss Payments and PortOne tell you to look a payment up before you trust its amount. `--api` answers those requests too, and the payment can be for an order in your database:
 
@@ -149,12 +149,20 @@ If your handler looks up its own data, put that data into the events. All of the
 
 ```yaml
 api-version: 2025-02-24.acacia
-ids: price=price_1Abc
+prices: test/fixtures/price.json
 set: |
   checkout.session.completed:data.object.client_reference_id=user_1
   customer.subscription.*:data.object.metadata.userId=user_1
-fixtures: test/fixtures/refund.json
+fixtures: test/fixtures/recorded.json
+# Send only what your endpoint is registered for.
+events: |
+  checkout.session.completed
+  customer.subscription.*
+  invoice.paid
+  charge.refunded
 ```
+
+`scenarios` picks the chains to send; by default all of the provider's are. If your handler rejects an event on purpose until what it is about has arrived, set `redeliver: true`.
 
 Most handlers answer `{"received":true}` whatever happens. Give the gate a command that prints what yours stored, and it compares that instead: duplicates, reordering, two events for one change and crashes must all leave the same data as one delivery in order.
 
@@ -176,6 +184,8 @@ api: true
 const api = process.env.STRIPE_API_BASE && new URL(process.env.STRIPE_API_BASE);
 const stripe = new Stripe(key, api ? { host: api.hostname, port: api.port, protocol: 'http' } : {});
 ```
+
+If the address of the API is fixed in your code, use `api-proxy: true` instead. The gate then gives your server an HTTPS proxy and a certificate for this run that lead `api.stripe.com` to the simulated one. This works with most HTTP clients on Linux, but not with those that bring their own root certificates, such as reqwest with `rustls-tls-webpki-roots`; the report tells you when yours is one of them. See [which clients work](docs/design.md#9-ci-gate).
 
 It also fails this API during each event, to see whether a retry finishes the work.
 
